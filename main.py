@@ -56,6 +56,8 @@ from modules.paths import (ASSETS_DIR, CLOTHING_ASSET, GAME_LOGO_ASSET, HAIR_SKI
                            PLAYER_CHARACTER_DIR, PROJECT_ROOT,
                            SAILBOAT_HULL_ASSET, VILLAGER_ATLAS_ASSET,
                            require_asset)
+from server import (STATE_ERROR, STATE_RUNNING, STATE_STARTING, STATE_STOPPED,
+                    ServerRunner, get_local_lan_ip)
 
 # ---------------------------------------------------------------------------
 # Constants & Configuration
@@ -2307,6 +2309,7 @@ class GameSession:
         if network:
             network.expected_seed = world.seed
         self.seed = seed
+        self.hosted_address = None
         self.customization = customization
         self.audio = audio
         self.audio_active = False
@@ -5263,15 +5266,22 @@ class GameSession:
         # In-Game Pause Modal
         if self.paused:
             pixel_overlay(screen, alpha=180)
-            mw, mh = 360, 220
+            mw, mh = (420, 260) if self.hosted_address else (360, 220)
             mx = (GAME_WIDTH - mw) // 2
-            my = (GAME_HEIGHT - mh) // 2
+            my = (GAME_HEIGHT - 220) // 2
             pixel_window(screen, (mx, my, mw, mh), tr("pause.title"), self.font,
                          accent=COLOR_BORDER_OUTER, title_color=COLOR_TEXT_GOLD)
             pixel_button(screen, self.pause_resume_rect, tr("pause.resume"), self.font,
                          self.pause_resume_rect.collidepoint(logical_mouse_pos), text_color=(255, 230, 160))
             pixel_button(screen, self.pause_menu_rect, tr("pause.menu"), self.font,
                          self.pause_menu_rect.collidepoint(logical_mouse_pos), text_color=(255, 230, 160))
+            if self.hosted_address:
+                host_line = self.small_font.render(
+                    tr("pause.hosting", address=self.hosted_address), True, COLOR_TEXT_GOLD)
+                screen.blit(host_line, host_line.get_rect(center=(GAME_WIDTH // 2, self.pause_menu_rect.bottom + 20)))
+                stop_line = self.small_font.render(
+                    tr("pause.menu_stops_host"), True, COLOR_TEXT_MUTED)
+                screen.blit(stop_line, stop_line.get_rect(center=(GAME_WIDTH // 2, self.pause_menu_rect.bottom + 42)))
 
     def draw_treant_tracker(self, screen):
         if not self.treant_progress.quest_active:
@@ -5814,7 +5824,7 @@ class BackgroundPreloader:
     Asynchronously executes expensive world generation and networking checks in a
     background daemon thread, safely passing prepared data to the main thread via a queue.
     """
-    def __init__(self, host='127.0.0.1', port=5555, audio=None, world_seed=42):
+    def __init__(self, host='127.0.0.1', port=5555, audio=None, world_seed=42, expected_seed=None):
         self.host = host
         self.port = port
         self.status = PreloadStatus.NOT_STARTED
@@ -5824,6 +5834,8 @@ class BackgroundPreloader:
         self.worker_thread = None
         self.configured_seed = int(world_seed)
         self.network = NetworkClient(host=self.host, port=self.port, offline_seed=self.configured_seed)
+        if expected_seed is not None:
+            self.network.expected_seed = int(expected_seed)
         self.game_session = None
         self.atlas = None
         self.finalizer = None
@@ -5846,7 +5858,8 @@ class BackgroundPreloader:
             self.progress = 0.05
             self.status_text = tr("preload.network")
 
-            connected = self.network.try_connect(timeout=0.6)
+            connect_timeout = 1.5 if self.network.expected_seed is not None else 0.6
+            connected = self.network.try_connect(timeout=connect_timeout)
             if self.cancelled:
                 self.network.close()
                 return
@@ -6232,6 +6245,7 @@ class AutumnGameApp:
         self.show_customize = False
         self.show_settings = False
         self.show_credits = False
+        self.show_host = False
         self.settings = load_settings()
         self.settings_draft = {}
         self.settings_focus = None
@@ -6239,6 +6253,18 @@ class AutumnGameApp:
         self.settings_notice = ""
         # (validated GameSettings, warning lines) while the confirmation is open.
         self.settings_pending = None
+
+        # Embedded Host Game server state
+        self.host_draft = {}
+        self.host_focus = None
+        self.host_error = ""
+        self.hosted_server = None
+        self.host_client_started = False
+        self.host_seed_text = self.settings.world_seed
+        self.host_seed_int = stable_seed(self.settings.world_seed)
+        self.host_port = self.settings.server_port
+        self.host_lan_ip = get_local_lan_ip()
+        self.hovered_host_btn = False
 
         # Display scaling / letterboxing variables
         self.scale = 1.0
@@ -6308,20 +6334,35 @@ class AutumnGameApp:
         menu_path = require_asset(MENU_BUTTONS_ASSET)
         menu_raw = pygame.image.load(str(menu_path)).convert_alpha()
         menu_crop_rect = pygame.Rect(76, 46, 901, 1464)
-        self.menu_orig = menu_raw.subsurface(menu_crop_rect).copy()
+        menu_cropped = menu_raw.subsurface(menu_crop_rect).copy()
 
-        self.menu_h = 490
-        self.menu_scale = self.menu_h / 1464.0
+        # Hide the broken Customize plank in memory without editing the PNG asset on disk:
+        # splice out the Customize plank (y=454..677) and shift Settings/Credits/Quit up.
+        cut_top = 454
+        cut_bottom = 677
+        splice_shift = cut_bottom - cut_top
+        overlap = 12
+        spliced_h = menu_cropped.get_height() - splice_shift
+        self.menu_orig = pygame.Surface((menu_cropped.get_width(), spliced_h), pygame.SRCALPHA)
+        self.menu_orig.blit(menu_cropped, (0, 0), pygame.Rect(0, 0, menu_cropped.get_width(), cut_top))
+        self.menu_orig.blit(
+            menu_cropped,
+            (0, cut_top - overlap),
+            pygame.Rect(0, cut_bottom - overlap, menu_cropped.get_width(),
+                        menu_cropped.get_height() - (cut_bottom - overlap)),
+        )
+
+        self.menu_scale = 490.0 / 1464.0
+        self.menu_h = round(spliced_h * self.menu_scale)
         self.menu_w = round(901 * self.menu_scale)
         self.menu_scaled = pygame.transform.scale(self.menu_orig, (self.menu_w, self.menu_h))
         self.menu_pos = (MENU_WIDTH - self.menu_w, 576 - self.menu_h - 10)
 
         raw_buttons = [
             ("Start Game", 241, 442, 74, 900),
-            ("Customize", 465, 663, 36, 890),
-            ("Settings", 688, 886, 59, 879),
-            ("Credits", 912, 1104, 87, 882),
-            ("Quit", 1125, 1301, 64, 886),
+            ("Settings", 688 - splice_shift, 886 - splice_shift, 59, 879),
+            ("Credits", 912 - splice_shift, 1104 - splice_shift, 87, 882),
+            ("Quit", 1125 - splice_shift, 1301 - splice_shift, 64, 886),
         ]
         self.menu_buttons = []
         for name, y1, y2, x1, x2 in raw_buttons:
@@ -6348,87 +6389,8 @@ class AutumnGameApp:
                 "hover_surf": sign_slice,
             })
 
-        # 4. Hair & Skin Sheet
-        hair_path = require_asset(HAIR_SKIN_ASSET)
-        self.hair_sheet = pygame.image.load(str(hair_path)).convert_alpha()
-
-        # 5. Cloth Sheet
-        cloth_path = require_asset(CLOTHING_ASSET)
-        self.cloth_sheet = pygame.image.load(str(cloth_path)).convert_alpha()
-
-        self.thumbnails = {"hair": [], "skin": [], "shirt": [], "pants": []}
-
-        hair_boxes = [
-            (38, 114, 210, 260),
-            (463, 114, 202, 260),
-            (880, 114, 205, 260),
-            (1300, 114, 205, 260),
-            (1720, 114, 205, 260),
-        ]
-        for box in hair_boxes:
-            sub = self.hair_sheet.subsurface(pygame.Rect(*box)).copy()
-            self.thumbnails["hair"].append(pygame.transform.smoothscale(sub, (36, 36)))
-
-        skin_boxes = [
-            (38, 490, 202, 194),
-            (463, 490, 202, 194),
-            (893, 490, 197, 194),
-            (1318, 490, 197, 194),
-            (1743, 490, 197, 194),
-        ]
-        for box in skin_boxes:
-            sub = self.hair_sheet.subsurface(pygame.Rect(*box)).copy()
-            self.thumbnails["skin"].append(pygame.transform.smoothscale(sub, (36, 36)))
-
-        top_boxes = [
-            (53, 91, 415, 247),
-            (489, 91, 390, 247),
-            (898, 91, 386, 247),
-            (1301, 91, 402, 247),
-            (1722, 91, 412, 247),
-        ]
-        for box in top_boxes:
-            sub = self.cloth_sheet.subsurface(pygame.Rect(*box)).copy()
-            self.thumbnails["shirt"].append(pygame.transform.smoothscale(sub, (36, 36)))
-
-        pants_boxes = [
-            (53, 430, 414, 263),
-            (489, 430, 390, 263),
-            (898, 430, 386, 263),
-            (1301, 430, 402, 263),
-            (1722, 430, 412, 263),
-        ]
-        for box in pants_boxes:
-            sub = self.cloth_sheet.subsurface(pygame.Rect(*box)).copy()
-            self.thumbnails["pants"].append(pygame.transform.smoothscale(sub, (36, 36)))
-
-        # Customization Panel Layout Coordinates
-        self.panel_rect = pygame.Rect(476, 68, 242, 440)
-        self.close_btn_rect = pygame.Rect(self.panel_rect.right - 24, self.panel_rect.top + 6, 18, 18)
-
-        self.category_defs = [
-            ("hair", "Hair Style"),
-            ("skin", "Skin Tone"),
-            ("shirt", "Top (Outfit)"),
-            ("pants", "Pants"),
-        ]
-        self.panel_slots = {}
-        slot_w, slot_h = 40, 40
-        slot_gap = 6
-        start_x = self.panel_rect.x + (self.panel_rect.width - (5 * slot_w + 4 * slot_gap)) // 2
-
-        for cat_idx, (cat_key, cat_title) in enumerate(self.category_defs):
-            cat_y = self.panel_rect.y + 40 + cat_idx * 98
-            self.panel_slots[cat_key] = {
-                "title": cat_title,
-                "label_pos": (start_x, cat_y),
-                "slots": [],
-            }
-            row_y = cat_y + 18
-            for opt_idx in range(5):
-                sx = start_x + opt_idx * (slot_w + slot_gap)
-                rect = pygame.Rect(sx, row_y, slot_w, slot_h)
-                self.panel_slots[cat_key]["slots"].append(rect)
+        # Main-menu Host Game button beside the preload status badge.
+        self.host_menu_btn_rect = pygame.Rect(256, MENU_HEIGHT - 40, 148, 28)
 
         self.load_logo()
         print("Menu assets loaded successfully!")
@@ -6574,6 +6536,7 @@ class AutumnGameApp:
             "random": pygame.Rect(mx + 428, row(0), 84, 28),
             "server_address": pygame.Rect(mx + 200, row(1), 312, 28),
             "server_port": pygame.Rect(mx + 200, row(2), 110, 28),
+            "host": pygame.Rect(mx + 324, row(2), 188, 28),
             "display": pygame.Rect(mx + 200, row(3), 220, 28),
             "size_prev": pygame.Rect(mx + 200, row(4), 32, 28),
             "size_value": pygame.Rect(mx + 236, row(4), 148, 28),
@@ -6590,6 +6553,8 @@ class AutumnGameApp:
         }
 
     def open_settings(self):
+        self.show_host = False
+        self.show_credits = False
         self.show_settings = True
         self.settings_draft = {"world_seed": self.settings.world_seed,
                                "server_address": self.settings.server_address,
@@ -6685,6 +6650,7 @@ class AutumnGameApp:
             # Offline progress is kept per world seed, so switching worlds is safe.
             self.save_game_progress("settings")
             self.preloader.game_session.deactivate_audio()
+        self.stop_hosted_server(restart_preloader=False)
         self.session_started = False
         self.preloader.cancel()
         self._apply_presentation(new)
@@ -6742,6 +6708,11 @@ class AutumnGameApp:
         if layout["random"].collidepoint(lx, ly):
             draft["world_seed"] = random_seed_text()
             self.settings_error = ""
+        elif layout["host"].collidepoint(lx, ly):
+            seed_val = draft.get("world_seed", self.settings.world_seed)
+            port_val = draft.get("server_port", str(self.settings.server_port))
+            self.close_settings()
+            self.open_host_modal(seed_override=seed_val, port_override=port_val)
         elif layout["display"].collidepoint(lx, ly):
             draft["display_mode"] = "windowed" if draft["display_mode"] == "fullscreen" else "fullscreen"
         elif layout["size_prev"].collidepoint(lx, ly) or layout["size_next"].collidepoint(lx, ly):
@@ -6761,6 +6732,213 @@ class AutumnGameApp:
             self.close_settings()
         elif not layout["panel"].collidepoint(lx, ly):
             self.settings_focus = None
+
+    # -----------------------------------------------------------------------
+    # Embedded Host Game Flow
+    # -----------------------------------------------------------------------
+    HOST_FIELDS = ("world_seed", "server_port")
+
+    def host_layout(self):
+        mw, mh = 540, 384
+        mx, my = (MENU_WIDTH - mw) // 2, (MENU_HEIGHT - mh) // 2
+        return {
+            "panel": pygame.Rect(mx, my, mw, mh),
+            "world_seed": pygame.Rect(mx + 165, my + 52, 240, 28),
+            "random": pygame.Rect(mx + 413, my + 52, 95, 28),
+            "server_port": pygame.Rect(mx + 165, my + 92, 120, 28),
+            "status_box": pygame.Rect(mx + 24, my + 134, mw - 48, 156),
+            "primary": pygame.Rect(mx + 42, my + 308, 144, 32),
+            "enter": pygame.Rect(mx + 198, my + 308, 144, 32),
+            "close": pygame.Rect(mx + 354, my + 308, 144, 32),
+        }
+
+    def open_host_modal(self, seed_override=None, port_override=None):
+        self.show_settings = False
+        self.show_credits = False
+        self.show_host = True
+        if self.hosted_server is not None and self.hosted_server.is_active:
+            seed_val = self.host_seed_text
+            port_val = str(self.host_port)
+        else:
+            seed_val = self.settings.world_seed if seed_override is None else str(seed_override)
+            port_val = str(self.settings.server_port) if port_override is None else str(port_override)
+        self.host_draft = {
+            "world_seed": seed_val,
+            "server_port": port_val,
+        }
+        self.host_lan_ip = get_local_lan_ip()
+        self.host_focus = None
+        self.host_error = ""
+
+    def close_host_modal(self):
+        self.show_host = False
+        self.host_focus = None
+
+    def _host_can_enter(self):
+        return (
+            self.hosted_server is not None
+            and self.hosted_server.state == STATE_RUNNING
+            and self.host_client_started
+            and self.preloader.status == PreloadStatus.READY
+            and self.preloader.network.connected
+            and self.preloader.game_session is not None
+        )
+
+    def _enter_game_from_menu(self):
+        if self.hosted_server is not None and self.hosted_server.is_active and not self.host_client_started:
+            return False
+        if self.preloader.status == PreloadStatus.READY and self.preloader.game_session:
+            if self.hosted_server is not None and self.hosted_server.is_running:
+                self.preloader.game_session.hosted_address = self.hosted_server.join_address
+            else:
+                self.preloader.game_session.hosted_address = None
+            self.state = "GAME"
+            self.session_started = True
+            self.preloader.game_session.autosave_enabled = True
+            self.preloader.game_session.activate_audio()
+            self.show_customize = False
+            self.show_settings = False
+            self.show_credits = False
+            self.show_host = False
+            self.update_letterbox()
+            return True
+        return False
+
+    def start_hosted_server(self):
+        try:
+            _, port = validate_endpoint("127.0.0.1", self.host_draft.get("server_port", ""))
+            seed_text = self.host_draft.get("world_seed", "").strip()
+            seed_int = stable_seed(seed_text)
+        except ValueError as exc:
+            self.host_error = str(exc)
+            return
+        session = self.preloader.game_session
+        if session is not None and session.boss_active:
+            self.host_error = tr("settings.busy")
+            return
+        if self.hosted_server is not None:
+            self.stop_hosted_server(restart_preloader=False)
+
+        self.host_error = ""
+        self.host_seed_text = seed_text
+        self.host_seed_int = seed_int
+        self.host_port = port
+        self.host_client_started = False
+        self.host_focus = None
+
+        runner = ServerRunner(host="0.0.0.0", port=port, seed=seed_int)
+        self.hosted_server = runner
+        runner.start()
+
+    def stop_hosted_server(self, restart_preloader=False):
+        runner = self.hosted_server
+        was_active = runner is not None and (runner.is_active or self.host_client_started)
+        if runner is not None:
+            runner.stop()
+            self.hosted_server = None
+        self.host_client_started = False
+        if restart_preloader and was_active:
+            if self.preloader.game_session is not None:
+                self.preloader.game_session.deactivate_audio()
+            self.session_started = False
+            self.preloader.cancel()
+            self.preloader = BackgroundPreloader(
+                self.settings.server_address,
+                self.settings.server_port,
+                self.audio,
+                stable_seed(self.settings.world_seed),
+            )
+            self.preloader.start()
+        return was_active
+
+    def _poll_hosted_server(self):
+        runner = self.hosted_server
+        if runner is None:
+            return
+        state = runner.state
+        if state == STATE_RUNNING and not self.host_client_started:
+            self.host_client_started = True
+            if self.preloader.game_session is not None:
+                self.save_game_progress("host")
+                self.preloader.game_session.deactivate_audio()
+            self.session_started = False
+            self.preloader.cancel()
+            self.preloader = BackgroundPreloader(
+                "127.0.0.1",
+                runner.port,
+                self.audio,
+                self.host_seed_int,
+                expected_seed=self.host_seed_int,
+            )
+            self.preloader.start()
+        if (state == STATE_RUNNING and self.host_client_started
+                and self.preloader.game_session is not None):
+            self.preloader.game_session.hosted_address = runner.join_address
+
+    def _host_key(self, event):
+        if event.key == pygame.K_ESCAPE:
+            self.close_host_modal()
+            return
+        active = self.hosted_server is not None and self.hosted_server.is_active
+        if event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+            if self._host_can_enter():
+                self._enter_game_from_menu()
+            elif not active:
+                self.start_hosted_server()
+            return
+        if active:
+            return
+        order = self.HOST_FIELDS
+        if event.key == pygame.K_TAB:
+            current = order.index(self.host_focus) if self.host_focus in order else -1
+            step = -1 if event.mod & pygame.KMOD_SHIFT else 1
+            self.host_focus = order[(current + step) % len(order)]
+            return
+        if not self.host_focus:
+            return
+        value = self.host_draft[self.host_focus]
+        if event.key == pygame.K_BACKSPACE:
+            self.host_draft[self.host_focus] = value[:-1]
+        elif event.key == pygame.K_a and event.mod & (pygame.KMOD_CTRL | pygame.KMOD_META):
+            self.host_draft[self.host_focus] = ""
+        elif event.unicode and event.unicode.isprintable():
+            max_len = 5 if self.host_focus == "server_port" else 80
+            if len(value) < max_len and (self.host_focus != "server_port" or event.unicode.isdigit()):
+                self.host_draft[self.host_focus] = value + event.unicode
+        self.host_error = ""
+
+    def _host_click(self, lx, ly):
+        layout = self.host_layout()
+        active = self.hosted_server is not None and self.hosted_server.is_active
+        if not active:
+            for name in self.HOST_FIELDS:
+                if layout[name].collidepoint(lx, ly):
+                    self.host_focus = name
+                    return
+            if layout["random"].collidepoint(lx, ly):
+                self.host_draft["world_seed"] = random_seed_text()
+                self.host_error = ""
+                return
+        if layout["primary"].collidepoint(lx, ly):
+            if active:
+                self.stop_hosted_server(restart_preloader=True)
+            else:
+                self.start_hosted_server()
+        elif layout["enter"].collidepoint(lx, ly):
+            if self._host_can_enter():
+                self._enter_game_from_menu()
+        elif layout["close"].collidepoint(lx, ly):
+            self.close_host_modal()
+        elif not layout["panel"].collidepoint(lx, ly):
+            self.host_focus = None
+
+    def _current_host_menu_rect(self):
+        if self.hosted_server is not None and self.hosted_server.is_active:
+            label = tr("menu.hosting_badge", address=self.hosted_server.join_address)
+            width = max(self.host_menu_btn_rect.width, self.font_renderer.font_small.size(label)[0] + 24)
+            return pygame.Rect(self.host_menu_btn_rect.x, self.host_menu_btn_rect.y,
+                               width, self.host_menu_btn_rect.height)
+        return self.host_menu_btn_rect
 
     # -----------------------------------------------------------------------
     # Event Handling
@@ -6785,6 +6963,7 @@ class AutumnGameApp:
                 if action == "MENU":
                     self.preloader.game_session.save_progress("menu")
                     self.preloader.game_session.deactivate_audio()
+                    self.stop_hosted_server(restart_preloader=True)
                     self.state = "MENU"
                     self.update_letterbox()
                     self.audio.play_menu_music()
@@ -6794,19 +6973,14 @@ class AutumnGameApp:
                     if self.show_settings:
                         self._settings_key(event)
                         continue
+                    if self.show_host:
+                        self._host_key(event)
+                        continue
                     if event.key == pygame.K_ESCAPE:
-                        if self.show_settings:
-                            self.show_settings = False
-                        elif self.show_credits:
+                        if self.show_credits:
                             self.show_credits = False
-                        elif self.show_customize:
-                            self.show_customize = False
                         elif self.preloader.game_session:
-                            self.state = "GAME"
-                            self.session_started = True
-                            self.preloader.game_session.autosave_enabled = True
-                            self.preloader.game_session.activate_audio()
-                            self.update_letterbox()
+                            self._enter_game_from_menu()
 
                 elif event.type == pygame.MOUSEMOTION:
                     lx, ly = self.window_to_logical(event.pos)
@@ -6818,7 +6992,11 @@ class AutumnGameApp:
 
     def on_menu_mouse_move(self, lx: int, ly: int):
         self.hovered_menu_button = -1
-        if self.state == "MENU" and not self.show_settings and not self.show_credits:
+        self.hovered_host_btn = False
+        if self.state == "MENU" and not self.show_settings and not self.show_credits and not self.show_host:
+            if self._current_host_menu_rect().collidepoint(lx, ly):
+                self.hovered_host_btn = True
+                return
             mx, my = self.menu_pos
             for idx, btn in enumerate(self.menu_buttons):
                 rect = btn["local_rect"]
@@ -6827,20 +7005,13 @@ class AutumnGameApp:
                     self.hovered_menu_button = idx
                     break
 
-        self.hovered_custom_slot = None
-        self.hovered_close_btn = False
-        if self.show_customize and not self.show_settings and not self.show_credits:
-            if self.close_btn_rect.collidepoint(lx, ly):
-                self.hovered_close_btn = True
-            for cat_key, cat_data in self.panel_slots.items():
-                for opt_idx, slot_rect in enumerate(cat_data["slots"]):
-                    if slot_rect.collidepoint(lx, ly):
-                        self.hovered_custom_slot = (cat_key, opt_idx)
-                        break
-
     def on_menu_mouse_click(self, lx: int, ly: int):
         if self.show_settings:
             self._settings_click(lx, ly)
+            return
+
+        if self.show_host:
+            self._host_click(lx, ly)
             return
 
         if self.show_credits:
@@ -6848,15 +7019,9 @@ class AutumnGameApp:
                 self.show_credits = False
             return
 
-        if self.show_customize:
-            if self.close_btn_rect.collidepoint(lx, ly):
-                self.show_customize = False
-                return
-            for cat_key, cat_data in self.panel_slots.items():
-                for opt_idx, slot_rect in enumerate(cat_data["slots"]):
-                    if slot_rect.collidepoint(lx, ly):
-                        self.customization[cat_key] = opt_idx
-                        return
+        if self._current_host_menu_rect().collidepoint(lx, ly):
+            self.open_host_modal()
+            return
 
         mx, my = self.menu_pos
         for idx, btn in enumerate(self.menu_buttons):
@@ -6868,19 +7033,10 @@ class AutumnGameApp:
 
     def trigger_menu_action(self, action_name: str):
         if action_name == "Start Game":
-            if self.preloader.status == PreloadStatus.READY and self.preloader.game_session:
-                self.state = "GAME"
-                self.session_started = True
-                self.preloader.game_session.autosave_enabled = True
-                self.preloader.game_session.activate_audio()
-                self.show_customize = False
-                self.show_settings = False
-                self.show_credits = False
-                self.update_letterbox()
-            else:
+            if self.hosted_server is not None and self.hosted_server.is_active and not self._host_can_enter():
+                self.open_host_modal()
+            elif not self._enter_game_from_menu():
                 print(f"[MENU] Start Game clicked, but world is still preparing ({self.preloader.progress:.0%})...")
-        elif action_name == "Customize":
-            self.show_customize = not self.show_customize
         elif action_name == "Settings":
             self.open_settings()
         elif action_name == "Credits":
@@ -6899,7 +7055,8 @@ class AutumnGameApp:
                                                   (MENU_WIDTH // 2, 32), font_type="large",
                                                   color=COLOR_TEXT_GOLD)
 
-        if self.hovered_menu_button >= 0 and self.state == "MENU" and not self.show_settings and not self.show_credits:
+        if (self.hovered_menu_button >= 0 and self.state == "MENU"
+                and not self.show_settings and not self.show_credits and not self.show_host):
             btn = self.menu_buttons[self.hovered_menu_button]
             rect = btn["local_rect"]
             sx = mx + rect.x
@@ -6998,65 +7155,149 @@ class AutumnGameApp:
             self.font_renderer.draw_text_centered(self.menu_surface, tr("menu.load_error"), badge_rect.center,
                                                   font_type="small", color=(255, 120, 120))
 
-    def render_customization_panel(self):
-        if not self.show_customize: return
+    def render_host_menu_button(self):
+        rect = self._current_host_menu_rect()
+        modal_open = self.show_settings or self.show_credits or self.show_host
+        hovered = self.hovered_host_btn and not modal_open
+        if self.hosted_server is not None and self.hosted_server.is_active:
+            label = tr("menu.hosting_badge", address=self.hosted_server.join_address)
+            fill = (38, 66, 36) if hovered else (26, 48, 26)
+            border = (170, 240, 150) if hovered else (100, 180, 90)
+            pygame.draw.rect(self.menu_surface, COLOR_TEXT_SHADOW, rect.move(2, 2))
+            pygame.draw.rect(self.menu_surface, fill, rect)
+            pygame.draw.rect(self.menu_surface, border, rect, 2)
+            self.font_renderer.draw_text_centered(self.menu_surface, label, rect.center,
+                                                  font_type="small", color=(190, 245, 170))
+        else:
+            self._menu_button(rect, tr("menu.host_game"), hovered=hovered, font_type="small")
 
-        px, py = self.panel_rect.x, self.panel_rect.y
-        panel_surf = pygame.Surface(self.panel_rect.size, pygame.SRCALPHA)
-        panel_surf.fill(COLOR_PANEL_BG)
-        self.menu_surface.blit(panel_surf, (px, py))
-        pygame.draw.rect(self.menu_surface, COLOR_PANEL_HEADER, (px + 3, py + 3, self.panel_rect.width - 6, 26))
-        pygame.draw.rect(self.menu_surface, COLOR_BORDER_OUTER, self.panel_rect, 2)
-        pygame.draw.rect(self.menu_surface, COLOR_BORDER_INNER, self.panel_rect.inflate(-4, -4), 1)
-        pygame.draw.line(self.menu_surface, COLOR_BORDER_OUTER, (px, py + 30), (self.panel_rect.right - 1, py + 30), 1)
+    def render_host_modal(self):
+        if not self.show_host:
+            return
+        self._menu_dim(180)
+        layout = self.host_layout()
+        panel = layout["panel"]
+        mouse = self.window_to_logical(pygame.mouse.get_pos())
+        runner = self.hosted_server
+        active = runner is not None and runner.is_active
+        self._menu_window(panel, tr("host.title"))
 
-        self.font_renderer.draw_text(self.menu_surface, tr("menu.customize_title"), (px + 10, py + 8),
-                                     font_type="med", color=COLOR_TEXT_GOLD)
+        labels = (
+            (tr("host.world_seed"), "world_seed"),
+            (tr("host.port"), "server_port"),
+        )
+        for label_text, name in labels:
+            rect = layout[name]
+            self.font_renderer.draw_text(self.menu_surface, label_text + ":", (panel.x + 24, rect.y + 7),
+                                         font_type="small", color=COLOR_TEXT_WARM)
+            focused = (not active) and self.host_focus == name
+            fill = (35, 23, 18) if active else ((72, 42, 25) if focused else (43, 25, 18))
+            border = COLOR_BORDER_INNER if active else (COLOR_TEXT_GOLD if focused else COLOR_BORDER_OUTER)
+            pygame.draw.rect(self.menu_surface, fill, rect)
+            pygame.draw.rect(self.menu_surface, border, rect, 2)
+            shown = self.host_draft.get(name, "")
+            while shown and self.font_renderer.font_small.size(shown + "|")[0] > rect.width - 14:
+                shown = shown[1:]
+            if focused and int(self.time_elapsed * 2) % 2 == 0:
+                shown += "|"
+            self.font_renderer.draw_text(self.menu_surface, shown, (rect.x + 7, rect.y + 7),
+                                         font_type="small",
+                                         color=COLOR_TEXT_MUTED if active else COLOR_TEXT_GOLD)
 
-        cb = self.close_btn_rect
-        btn_bg = (120, 45, 30) if self.hovered_close_btn else (80, 32, 22)
-        pygame.draw.rect(self.menu_surface, btn_bg, cb)
-        pygame.draw.rect(self.menu_surface, COLOR_BORDER_OUTER, cb, 1)
-        self.font_renderer.draw_text_centered(self.menu_surface, "X", cb.center,
-                                              font_type="med", color=(255, 235, 215))
+        self._menu_button(layout["random"], tr("settings.random"),
+                          (not active) and layout["random"].collidepoint(mouse), enabled=not active)
 
-        pulse_val = 0.5 + 0.5 * math.sin(self.time_elapsed * 5.0)
+        # Status & LAN Info Panel
+        box = layout["status_box"]
+        pygame.draw.rect(self.menu_surface, (20, 12, 9), box)
+        pygame.draw.rect(self.menu_surface, COLOR_BORDER_INNER, box, 2)
 
-        for cat_key, cat_data in self.panel_slots.items():
-            lx, ly = cat_data["label_pos"]
-            self.font_renderer.draw_text(self.menu_surface, cat_data["title"], (lx, ly),
-                                         font_type="med", color=COLOR_TEXT_WARM)
+        state = runner.state if runner is not None else STATE_STOPPED
+        if state == STATE_STARTING:
+            pct = int(runner.progress * 100)
+            status_text = tr("host.status_starting", pct=pct)
+            status_color = COLOR_TEXT_GOLD
+        elif state == STATE_RUNNING:
+            status_text = tr("host.status_running")
+            status_color = (165, 240, 150)
+        elif state == STATE_ERROR:
+            status_text = tr("host.status_error")
+            status_color = (255, 130, 110)
+        else:
+            status_text = tr("host.status_stopped")
+            status_color = COLOR_TEXT_MUTED
 
-            selected_idx = self.customization.get(cat_key, 0)
-            for opt_idx, slot_rect in enumerate(cat_data["slots"]):
-                sx, sy = slot_rect.x, slot_rect.y
-                sw, sh = slot_rect.width, slot_rect.height
+        self.font_renderer.draw_text(self.menu_surface, status_text, (box.x + 12, box.y + 12),
+                                     font_type="med", color=status_color)
 
-                pygame.draw.rect(self.menu_surface, COLOR_SLOT_BG, slot_rect)
+        if runner is not None and state in (STATE_STARTING, STATE_RUNNING):
+            display_addr = runner.join_address
+            display_port = runner.port
+            display_seed = runner.seed
+        else:
+            port_raw = self.host_draft.get("server_port", str(self.settings.server_port)).strip() or str(self.settings.server_port)
+            display_addr = f"{self.host_lan_ip}:{port_raw}"
+            display_port = port_raw
+            try:
+                display_seed = stable_seed(self.host_draft.get("world_seed", ""))
+            except ValueError:
+                display_seed = "-"
 
-                if opt_idx < len(self.thumbnails[cat_key]):
-                    thumb = self.thumbnails[cat_key][opt_idx]
-                    tx = sx + (sw - thumb.get_width()) // 2
-                    ty = sy + (sh - thumb.get_height()) // 2
-                    self.menu_surface.blit(thumb, (tx, ty))
+        self.font_renderer.draw_text(self.menu_surface, tr("host.lan_address", address=display_addr),
+                                     (box.x + 12, box.y + 38), font_type="med", color=COLOR_TEXT_GOLD)
+        self.font_renderer.draw_text(self.menu_surface,
+                                     tr("host.local_info", port=display_port, seed=display_seed),
+                                     (box.x + 12, box.y + 62), font_type="small", color=COLOR_TEXT_WARM)
 
-                is_selected = (opt_idx == selected_idx)
-                is_hovered = (self.hovered_custom_slot == (cat_key, opt_idx))
+        # Detail / progress / error line
+        detail_y = box.y + 88
+        if self.host_error:
+            detail_msg, detail_color = self.host_error, (255, 145, 105)
+        elif state == STATE_ERROR and runner is not None and runner.error:
+            detail_msg, detail_color = runner.error, (255, 145, 105)
+        elif state == STATE_STARTING:
+            detail_msg, detail_color = tr("host.client_waiting"), COLOR_TEXT_MUTED
+        elif state == STATE_RUNNING:
+            if self._host_can_enter():
+                detail_msg = tr("host.client_ready", port=runner.port)
+                detail_color = (165, 240, 150)
+            elif self.preloader.status == PreloadStatus.READY and not self.preloader.network.connected:
+                err = self.preloader.network.error_msg or "Connection failed"
+                detail_msg = tr("host.client_failed", error=err[:72])
+                detail_color = (255, 145, 105)
+            else:
+                pct = int(self.preloader.progress * 100)
+                detail_msg = tr("host.client_connecting", pct=pct)
+                detail_color = COLOR_TEXT_GOLD
+        else:
+            detail_msg, detail_color = tr("host.share_hint"), COLOR_TEXT_MUTED
 
-                if is_selected:
-                    gold_r = 255
-                    gold_g = int(200 + 35 * pulse_val)
-                    gold_b = int(40 + 30 * pulse_val)
-                    pygame.draw.rect(self.menu_surface, (gold_r, gold_g, gold_b),
-                                     (sx - 1, sy - 1, sw + 2, sh + 2), 2)
-                    self.menu_surface.set_at((sx - 1, sy - 1), (255, 255, 180))
-                    self.menu_surface.set_at((sx + sw, sy - 1), (255, 255, 180))
-                    self.menu_surface.set_at((sx - 1, sy + sh), (255, 255, 180))
-                    self.menu_surface.set_at((sx + sw, sy + sh), (255, 255, 180))
-                elif is_hovered:
-                    pygame.draw.rect(self.menu_surface, COLOR_SLOT_HOVER, slot_rect, 1)
-                else:
-                    pygame.draw.rect(self.menu_surface, COLOR_SLOT_BORDER, slot_rect, 1)
+        for idx, line in enumerate(self._wrap_menu_text(detail_msg, box.width - 24)[:2]):
+            self.font_renderer.draw_text(self.menu_surface, line, (box.x + 12, detail_y + idx * 16),
+                                         font_type="small", color=detail_color)
+
+        if state == STATE_RUNNING and not self._host_can_enter() and self.preloader.status == PreloadStatus.LOADING:
+            bar_x, bar_y, bar_w, bar_h = box.x + 12, box.bottom - 18, box.width - 24, 6
+            pygame.draw.rect(self.menu_surface, (36, 22, 16), (bar_x, bar_y, bar_w, bar_h))
+            fill_w = int(bar_w * max(0.0, min(1.0, self.preloader.progress)))
+            if fill_w > 0:
+                pygame.draw.rect(self.menu_surface, (225, 140, 45), (bar_x, bar_y, fill_w, bar_h))
+        elif state == STATE_STARTING and runner is not None:
+            bar_x, bar_y, bar_w, bar_h = box.x + 12, box.bottom - 18, box.width - 24, 6
+            pygame.draw.rect(self.menu_surface, (36, 22, 16), (bar_x, bar_y, bar_w, bar_h))
+            fill_w = int(bar_w * max(0.0, min(1.0, runner.progress)))
+            if fill_w > 0:
+                pygame.draw.rect(self.menu_surface, (225, 140, 45), (bar_x, bar_y, fill_w, bar_h))
+
+        primary_label = tr("host.stop") if active else tr("host.start")
+        self._menu_button(layout["primary"], primary_label, layout["primary"].collidepoint(mouse), font_type="med")
+        can_enter = self._host_can_enter()
+        self._menu_button(layout["enter"], tr("host.enter"),
+                          can_enter and layout["enter"].collidepoint(mouse), enabled=can_enter, font_type="med")
+        self._menu_button(layout["close"], tr("host.close"), layout["close"].collidepoint(mouse), font_type="med")
+        self.font_renderer.draw_text_centered(self.menu_surface, tr("host.tab_hint"),
+                                              (panel.centerx, panel.bottom - 14), font_type="small",
+                                              color=COLOR_TEXT_MUTED)
 
     def render_settings_modal(self):
         if not self.show_settings:
@@ -7094,6 +7335,7 @@ class AutumnGameApp:
         width, height = draft["window_size"]
         values = {
             "random": tr("settings.random"),
+            "host": tr("menu.host_game"),
             "display": tr("settings.fullscreen") if draft["display_mode"] == "fullscreen" else tr("settings.windowed"),
             "size_prev": "<", "size_next": ">", "volume_down": "-", "volume_up": "+",
             "scaling": tr("settings.pixel_perfect") if draft["pixel_perfect"] else tr("settings.fit"),
@@ -7217,18 +7459,19 @@ class AutumnGameApp:
             # 5. Wooden Menu & UI
             self.render_wooden_menu()
             self.render_preload_status_badge()
-            self.render_customization_panel()
+            self.render_host_menu_button()
 
             self.draw_menu_backdrop()
             self.window.blit(pygame.transform.scale(self.menu_surface, (self.target_w, self.target_h)),
                              (self.offset_x, self.offset_y))
             self.draw_logo()
-            if self.show_settings or self.show_credits:
+            if self.show_settings or self.show_credits or self.show_host:
                 # Modal windows go on a transparent layer above the logo.
                 base, self.menu_surface = self.menu_surface, self.menu_overlay
                 self.menu_overlay.fill((0, 0, 0, 0))
                 try:
                     self.render_settings_modal()
+                    self.render_host_modal()
                     self.render_credits_modal()
                 finally:
                     self.menu_surface = base
@@ -7250,7 +7493,8 @@ class AutumnGameApp:
             dt = min(self.clock.tick(FPS) / 1000.0, 0.05)
             self.time_elapsed += dt
 
-            # 1. Poll background preloader
+            # 1. Poll embedded host server & background preloader
+            self._poll_hosted_server()
             self.preloader.poll(self.customization)
 
             # 2. Update ambient effects
@@ -7283,6 +7527,7 @@ class AutumnGameApp:
         self.remember_window_size()
         if self.preloader.network:
             self.preloader.network.close()
+        self.stop_hosted_server(restart_preloader=False)
         self.audio.stop_all()
         pygame.quit()
 

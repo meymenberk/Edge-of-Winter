@@ -5,9 +5,11 @@ negotiate protocol 2 and receive sparse depleted-resource snapshots and harvest
 acknowledgements. The server owns respawn deadlines, including during client pause.
 """
 import argparse
+import errno
 import json
 import math
 import socket
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -23,6 +25,37 @@ from modules.treant_boss import (BOSS_DAMAGED, ENCOUNTER_COMPLETED, PLAYER_HIT,
 HOST = '127.0.0.1'
 PORT = 5555
 WORLD_SEED = 42
+
+STATE_STOPPED = 'stopped'
+STATE_STARTING = 'starting'
+STATE_RUNNING = 'running'
+STATE_ERROR = 'error'
+
+
+class _ServerStopped(Exception):
+    """Internal sentinel raised to abort world generation on stop()."""
+
+
+def get_local_lan_ip():
+    """Return this machine's best-effort LAN IPv4 address (never raises)."""
+    for target in (('192.0.2.1', 80), ('8.8.8.8', 80)):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                probe.settimeout(0.2)
+                probe.connect(target)
+                ip = probe.getsockname()[0]
+                if ip and not ip.startswith('127.'):
+                    return ip
+        except OSError:
+            continue
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip and not ip.startswith('127.') and not ip.startswith('169.254.'):
+                return ip
+    except OSError:
+        pass
+    return '127.0.0.1'
 
 
 class ResourceAuthority:
@@ -450,7 +483,7 @@ class GameServer:
             target['invulnerable_until'] = now + .42
         return True
 
-    def handle_client(self, conn, addr, player_id):
+    def handle_client(self, conn, addr, player_id, stop_event=None):
         with self.lock:
             spawn_island, spawn = self.allocate_spawn(player_id)
             self.players[player_id] = dict(x=spawn[0], y=spawn[1], facing='down', moving=False,
@@ -475,6 +508,8 @@ class GameServer:
         last_progress_sequence = 0
         last_animal_snapshot_at = 0.0
         try:
+            if stop_event is not None:
+                conn.settimeout(0.25)
             with self.lock:
                 hello = dict(id=player_id, seed=self.world.seed, world_version=WORLD_VERSION, resources=True,
                              pvp=True, animal_authority=True, treant_progress=True,
@@ -488,8 +523,11 @@ class GameServer:
                              animals=self.animal_snapshot(), world_loot=self.loot_snapshot())
             conn.sendall((json.dumps(hello) + '\n').encode())
             buffer = b''
-            while True:
-                data = conn.recv(65536)
+            while stop_event is None or not stop_event.is_set():
+                try:
+                    data = conn.recv(65536)
+                except socket.timeout:
+                    continue
                 if not data:
                     break
                 buffer += data
@@ -666,22 +704,299 @@ class GameServer:
                 for t in self.trades.values():
                     if t.get('from_pid') == player_id and t.get('status') == 'pending':
                         t['status'] = 'cancelled'
-            conn.close()
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
+class ServerRunner:
+    """Thread-safe, in-process TCP multiplayer server runner.
+
+    Runs the TCP server in a background daemon thread with a 0.25s socket
+    timeout and a ``threading.Event`` stop flag so the game can host
+    multiplayer directly from the menu (and inside packaged executables)
+    without spawning an external Python subprocess.
+    """
+
+    STOPPED = STATE_STOPPED
+    STARTING = STATE_STARTING
+    RUNNING = STATE_RUNNING
+    ERROR = STATE_ERROR
+
+    def __init__(self, host='0.0.0.0', port=PORT, seed=WORLD_SEED, *, quiet=False):
+        self.host = str(host)
+        self.port = int(port)
+        self.seed = seed if isinstance(seed, int) else stable_seed(seed)
+        self._quiet = bool(quiet)
+        self._lock = threading.RLock()
+        self._stop_event = threading.Event()
+        self._ready_event = threading.Event()
+        self._state = STATE_STOPPED
+        self._error = None
+        self._progress = 0.0
+        self._lan_ip = get_local_lan_ip()
+        self._thread = None
+        self._listener = None
+        self._game = None
+        self._clients = set()
+        self._client_threads = set()
+
+    @staticmethod
+    def get_local_lan_ip():
+        return get_local_lan_ip()
+
+    @property
+    def state(self):
+        with self._lock:
+            return self._state
+
+    @property
+    def is_running(self):
+        with self._lock:
+            return self._state == STATE_RUNNING
+
+    @property
+    def is_active(self):
+        with self._lock:
+            return self._state in (STATE_STARTING, STATE_RUNNING)
+
+    @property
+    def error(self):
+        with self._lock:
+            return self._error
+
+    @property
+    def progress(self):
+        with self._lock:
+            return self._progress
+
+    @property
+    def lan_ip(self):
+        with self._lock:
+            return self._lan_ip
+
+    @property
+    def join_address(self):
+        with self._lock:
+            display_host = self._lan_ip if self.host in ('0.0.0.0', '') else self.host
+            return f'{display_host}:{self.port}'
+
+    @property
+    def player_count(self):
+        with self._lock:
+            game = self._game
+        if game is None:
+            return 0
+        with game.lock:
+            return len(game.players)
+
+    def _log(self, message):
+        if not self._quiet and sys.stdout is not None:
+            try:
+                print(message, flush=True)
+            except OSError:
+                pass
+
+    def _format_bind_error(self, exc):
+        err_no = getattr(exc, 'errno', None)
+        win_err = getattr(exc, 'winerror', None)
+        if err_no == errno.EADDRINUSE or win_err == 10048:
+            return f'Port {self.port} is already in use.'
+        if err_no == errno.EACCES or win_err == 10013:
+            return f'Permission denied while binding port {self.port}.'
+        if err_no == errno.EADDRNOTAVAIL or win_err == 10049:
+            return f'Cannot bind address {self.host}:{self.port}.'
+        return str(exc)
+
+    def start(self):
+        with self._lock:
+            if self._state in (STATE_STARTING, STATE_RUNNING):
+                return False
+            self._stop_event.clear()
+            self._ready_event.clear()
+            self._error = None
+            self._progress = 0.0
+            self._lan_ip = get_local_lan_ip()
+            self._game = None
+            self._listener = None
+            self._clients.clear()
+            self._client_threads.clear()
+            self._state = STATE_STARTING
+            thread = threading.Thread(
+                target=self._run,
+                name=f'edge-server-{self.port}',
+                daemon=True,
+            )
+            self._thread = thread
+        thread.start()
+        return True
+
+    def wait_until_ready(self, timeout=None):
+        self._ready_event.wait(timeout)
+        return self.is_running
+
+    @staticmethod
+    def _close_socket(sock):
+        if sock is None:
+            return
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+    def _close_all_sockets(self):
+        with self._lock:
+            listener = self._listener
+            self._listener = None
+            clients = list(self._clients)
+            self._clients.clear()
+        self._close_socket(listener)
+        for conn in clients:
+            self._close_socket(conn)
+
+    def _handle_client_wrapper(self, game, conn, addr, player_id):
+        try:
+            game.handle_client(conn, addr, player_id, stop_event=self._stop_event)
+        finally:
+            with self._lock:
+                self._clients.discard(conn)
+                self._client_threads.discard(threading.current_thread())
+
+    def _run(self):
+        listener = None
+        try:
+            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            else:
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.settimeout(0.25)
+            listener.bind((self.host, self.port))
+            bound_port = listener.getsockname()[1]
+            with self._lock:
+                self._listener = listener
+                self.port = bound_port
+        except OSError as exc:
+            self._close_socket(listener)
+            with self._lock:
+                self._listener = None
+                self._error = self._format_bind_error(exc)
+                self._state = STATE_ERROR
+            self._ready_event.set()
+            return
+
+        try:
+            if self._stop_event.is_set():
+                return
+
+            self._log(f'[SERVER] Generating shared world {self.seed}...')
+
+            def on_progress(p):
+                if self._stop_event.is_set():
+                    raise _ServerStopped()
+                with self._lock:
+                    self._progress = max(0.0, min(1.0, float(p)))
+
+            world = make_world(self.seed, on_progress)
+            if self._stop_event.is_set():
+                return
+
+            game = GameServer(world)
+            listener.listen(8)
+            with self._lock:
+                if self._stop_event.is_set():
+                    return
+                self._game = game
+                self._progress = 1.0
+                self._state = STATE_RUNNING
+            self._log(f'[SERVER] Ready on {self.host}:{self.port}')
+            self._ready_event.set()
+
+            player_id = 0
+            while not self._stop_event.is_set():
+                try:
+                    conn, addr = listener.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    if self._stop_event.is_set():
+                        break
+                    raise
+                if self._stop_event.is_set():
+                    self._close_socket(conn)
+                    break
+                thread = threading.Thread(
+                    target=self._handle_client_wrapper,
+                    args=(game, conn, addr, player_id),
+                    name=f'edge-client-{player_id}',
+                    daemon=True,
+                )
+                with self._lock:
+                    if self._stop_event.is_set():
+                        self._close_socket(conn)
+                        break
+                    self._clients.add(conn)
+                    self._client_threads.add(thread)
+                thread.start()
+                player_id += 1
+        except _ServerStopped:
+            pass
+        except Exception as exc:
+            if not self._stop_event.is_set():
+                with self._lock:
+                    self._error = str(exc)
+                    self._state = STATE_ERROR
+                self._ready_event.set()
+        finally:
+            self._close_all_sockets()
+            with self._lock:
+                self._game = None
+                if self._state != STATE_ERROR or self._stop_event.is_set():
+                    self._state = STATE_STOPPED
+            self._ready_event.set()
+
+    def stop(self, timeout=2.0):
+        with self._lock:
+            self._stop_event.set()
+            thread = self._thread
+            client_threads = list(self._client_threads)
+        self._close_all_sockets()
+        current = threading.current_thread()
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        if thread is not None and thread is not current and thread.is_alive():
+            remaining = max(0.0, deadline - time.monotonic())
+            thread.join(timeout=remaining)
+        for cthread in client_threads:
+            if cthread is not current and cthread.is_alive():
+                remaining = max(0.0, deadline - time.monotonic())
+                if remaining <= 0.0:
+                    break
+                cthread.join(timeout=remaining)
+        with self._lock:
+            self._thread = None
+            self._client_threads.clear()
+            self._state = STATE_STOPPED
+        self._ready_event.set()
 
 
 def serve(host=HOST, port=PORT, seed=WORLD_SEED):
-    print(f'[SERVER] Generating shared world {seed}...', flush=True)
-    game = GameServer(make_world(seed))
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listener.bind((host, port))
-        listener.listen(8)
-        print(f'[SERVER] Ready on {host}:{port}', flush=True)
-        player_id = 0
-        while True:
-            conn, addr = listener.accept()
-            threading.Thread(target=game.handle_client, args=(conn, addr, player_id), daemon=True).start()
-            player_id += 1
+    runner = ServerRunner(host=host, port=port, seed=seed)
+    runner.start()
+    try:
+        while runner.is_active:
+            time.sleep(0.25)
+        if runner.state == STATE_ERROR:
+            raise OSError(runner.error or 'Server failed to start')
+    except KeyboardInterrupt:
+        runner.stop()
+        raise
+    finally:
+        runner.stop()
 
 
 def parse_args(argv=None):
