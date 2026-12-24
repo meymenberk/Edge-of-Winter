@@ -131,11 +131,11 @@ class AudioManager:
         "evil_laugh": 1,
     }
     CREATURE_INTERVALS = {
-        "sheep": (12.0, 25.0),
-        "cow": (15.0, 30.0),
-        "wolf": (10.0, 22.0),
-        "monster": (12.0, 25.0),
-        "pirate": (18.0, 35.0),
+        "sheep": (16.0, 32.0),
+        "cow": (18.0, 36.0),
+        "wolf": (14.0, 28.0),
+        "monster": (16.0, 30.0),
+        "pirate": (20.0, 38.0),
     }
     CREATURE_SOUNDS = {
         "sheep": ("sheep",),
@@ -414,8 +414,8 @@ class AudioManager:
         return True
 
     def update_creatures(self, dt: float, entities, player_position,
-                         hearing_range: float = 15.0) -> None:
-        """Advance stable per-entity vocal timers and play at most an organic pair."""
+                         hearing_range: float = 12.0) -> None:
+        """Advance stable per-entity vocal timers for nearby creatures only."""
         if not self.enabled or not self.gameplay_active:
             return
         dt = max(0.0, float(dt))
@@ -425,6 +425,9 @@ class AudioManager:
         for entity_id, kind, x, y, alive in entities:
             if not alive or kind not in self.CREATURE_INTERVALS:
                 continue
+            distance = ((x - px) ** 2 + (y - py) ** 2) ** .5
+            if distance > hearing_range:
+                continue
             entity_id = str(entity_id)
             live_ids.add(entity_id)
             timer = self._creature_timers.get(entity_id)
@@ -432,14 +435,13 @@ class AudioManager:
                 bounds = self.CREATURE_INTERVALS[kind]
                 timer = CreatureTimer(kind, self.rng.uniform(*bounds), self._clock)
                 self._creature_timers[entity_id] = timer
-            timer.remaining -= dt
+            timer.remaining = max(0.0, timer.remaining - dt)
             timer.last_seen = self._clock
-            distance = ((x - px) ** 2 + (y - py) ** 2) ** .5
-            if timer.remaining <= 0 and distance <= hearing_range:
+            if timer.remaining <= 0:
                 eligible.append((distance, entity_id, kind))
 
-        # Entity lists are authoritative each call, so removed/dead entries can be
-        # discarded immediately. A small grace path also protects intermittent feeds.
+        # Entity lists are authoritative each call, so removed/dead or out-of-range
+        # entries are discarded after a brief grace window and start fresh on re-entry.
         for entity_id, timer in tuple(self._creature_timers.items()):
             if entity_id not in live_ids and self._clock - timer.last_seen > 1.0:
                 self._creature_timers.pop(entity_id, None)
@@ -450,7 +452,7 @@ class AudioManager:
             pygame.mixer.Channel(index).get_busy()
             for index in self.CHANNEL_POOLS["creature"]
         )
-        if active_creatures >= 2:
+        if active_creatures >= 1:
             return
         distance, entity_id, kind = min(eligible)
         attenuation = self._clamp(1.0 - distance / hearing_range)
@@ -461,12 +463,12 @@ class AudioManager:
         if sound_name:
             bounds = self.CREATURE_INTERVALS[kind]
             self._creature_timers[entity_id].remaining = self.rng.uniform(*bounds)
-            self._creature_global_cooldown = 2.0
+            self._creature_global_cooldown = 5.0
         else:
             # A full channel or an already-playing identical call should not turn
             # into a new random playback attempt on every rendered frame.
-            self._creature_timers[entity_id].remaining = self.rng.uniform(.7, 1.3)
-            self._creature_global_cooldown = .35
+            self._creature_timers[entity_id].remaining = self.rng.uniform(1.5, 3.0)
+            self._creature_global_cooldown = 1.0
 
     def update(self, dt: float) -> None:
         if not self.enabled:

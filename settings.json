@@ -2,9 +2,9 @@
   "world_seed": "553012369",
   "server_address": "127.0.0.1",
   "server_port": 5555,
-  "display_mode": "fullscreen",
-  "window_width": 1920,
-  "window_height": 1080,
+  "display_mode": "windowed",
+  "window_width": 1586,
+  "window_height": 897,
   "pixel_perfect": false,
   "music_volume": 0
 }

@@ -41,8 +41,8 @@ import pygame
 import numpy as np
 
 from modules.audio_manager import AudioManager
-from modules.display import (VIEWPORT, desktop_size, enable_hidpi_awareness, fit_window_size,
-                             logical_mouse_pos, window_size_options)
+from modules.display import (VIEWPORT, apply_display_mode, desktop_size, enable_hidpi_awareness,
+                             fit_window_size, logical_mouse_pos, window_size_options)
 from modules.localization import (DEVELOPER_CREDIT, GAME_TITLE, RESOURCE_ACTIONS, TREANT_STORY,
                                   action_label, creature_name, format_amounts, item_name, tr,
                                   weapon_name)
@@ -2944,19 +2944,41 @@ class GameSession:
             return "walking_on_dirt"
         return None
 
-    def _creature_audio_entities(self):
-        for animal in self.animal_system.animals:
-            yield animal.id, animal.kind, animal.x, animal.y, animal.alive
-        for monster in self.quest_system.monsters:
-            if monster.kind == "wolf":
-                kind = "wolf"
-            elif monster.kind == "pirate":
-                kind = "pirate"
-            else:
-                kind = "monster"
-            yield monster.id, kind, monster.x, monster.y, monster.alive
+    CREATURE_HEARING_RANGE = 12.0
+
+    def _creature_audio_entities(self, hearing_range=None):
+        if self.boss_active:
+            return
+        max_range = self.CREATURE_HEARING_RANGE if hearing_range is None else float(hearing_range)
+        px, py = self.player.x, self.player.y
+        player_island_index = None
+        if not self.is_sailing:
+            tx, ty = int(px), int(py)
+            if 0 <= tx < COLS and 0 <= ty < ROWS:
+                idx = self.world.owners[ty][tx]
+                if 0 <= idx < len(self.world.islands):
+                    player_island_index = idx
+
+        if not self.is_sailing and player_island_index is not None:
+            for animal in self.animal_system.animals:
+                if (animal.alive and animal.island_index == player_island_index
+                        and math.hypot(animal.x - px, animal.y - py) <= max_range):
+                    yield animal.id, animal.kind, animal.x, animal.y, animal.alive
+            for monster in self.quest_system.monsters:
+                if not (monster.alive and monster.island_index == player_island_index
+                        and math.hypot(monster.x - px, monster.y - py) <= max_range):
+                    continue
+                if monster.kind == "wolf":
+                    kind = "wolf"
+                elif monster.kind == "pirate":
+                    kind = "pirate"
+                else:
+                    kind = "monster"
+                yield monster.id, kind, monster.x, monster.y, monster.alive
+
         for ship in self.naval.ships:
-            if ship.kind == "pirate":
+            if (ship.alive and ship.kind == "pirate"
+                    and math.hypot(ship.x - px, ship.y - py) <= max_range):
                 yield ship.id, "pirate", ship.x, ship.y, ship.alive
 
     def _update_boss_audio(self):
@@ -3008,7 +3030,12 @@ class GameSession:
 
         self._update_boss_audio()
         if not self.is_simulation_paused() and not self.boss_active:
-            self.audio.update_creatures(dt, self._creature_audio_entities(), self.player)
+            self.audio.update_creatures(
+                dt,
+                self._creature_audio_entities(self.CREATURE_HEARING_RANGE),
+                self.player,
+                hearing_range=self.CREATURE_HEARING_RANGE,
+            )
         self.audio.update(dt)
 
     def is_online(self):
@@ -6725,18 +6752,20 @@ class AutumnGameApp:
         return VIEWPORT.to_logical(pos)
 
     def apply_display(self, settings):
-        """Open the window in the configured mode; fullscreen uses the desktop resolution."""
+        """Open or transition the window in the configured mode; fullscreen uses desktop size."""
         self.is_fullscreen = settings.display_mode == "fullscreen"
-        if self.is_fullscreen:
-            self.window = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
-        else:
-            size = fit_window_size((settings.window_width, settings.window_height), desktop_size())
-            self.window = pygame.display.set_mode(size, pygame.RESIZABLE)
+        self.window = apply_display_mode(
+            settings.display_mode,
+            (settings.window_width, settings.window_height),
+            caption=GAME_TITLE,
+        )
         self.update_letterbox()
 
     def toggle_fullscreen(self):
         mode = "windowed" if self.is_fullscreen else "fullscreen"
         self.settings = replace(self.settings, display_mode=mode)
+        if self.show_settings and isinstance(self.settings_draft, dict):
+            self.settings_draft["display_mode"] = mode
         self.apply_display(self.settings)
         try:
             save_settings(self.settings)
@@ -6811,7 +6840,8 @@ class AutumnGameApp:
         seed_changed = seed_text != self.settings.world_seed
         server_changed = (host, port) != (self.settings.server_address, self.settings.server_port)
         if not (seed_changed or server_changed):
-            if self._presentation(new) == self._presentation(self.settings):
+            if (self._presentation(new) == self._presentation(self.settings)
+                    and self.is_fullscreen == (new.display_mode == "fullscreen")):
                 self.close_settings()
                 return
             # Display and volume changes never touch the world: apply right away.
@@ -6855,7 +6885,8 @@ class AutumnGameApp:
         self.settings = new
         if self.audio is not None and new.music_volume != old.music_volume:
             self.audio.set_category_volume("music", new.music_volume / 100)
-        if self._presentation(new)[:4] != self._presentation(old)[:4]:
+        if (self._presentation(new)[:4] != self._presentation(old)[:4]
+                or self.is_fullscreen != (new.display_mode == "fullscreen")):
             self.apply_display(new)
 
     def _commit_settings(self, new):
@@ -7169,8 +7200,10 @@ class AutumnGameApp:
                 return
 
             elif event.type in (pygame.VIDEORESIZE, pygame.WINDOWSIZECHANGED):
-                self.window = pygame.display.get_surface()
-                self.update_letterbox()
+                surface = pygame.display.get_surface()
+                if surface is not None:
+                    self.window = surface
+                    self.update_letterbox()
 
             elif event.type == pygame.KEYDOWN and event.key == pygame.K_F11:
                 self.toggle_fullscreen()
@@ -7752,7 +7785,7 @@ class AutumnGameApp:
 
     def remember_window_size(self):
         """Persist a window the player resized by dragging (windowed mode only)."""
-        if self.is_fullscreen:
+        if self.is_fullscreen or self.window is None or (self.window.get_flags() & pygame.FULLSCREEN):
             return
         width, height = self.window.get_size()
         if (width, height) == (self.settings.window_width, self.settings.window_height):

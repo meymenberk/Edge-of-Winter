@@ -12,6 +12,7 @@ logical pixel whatever the window size, fullscreen state or display density.
 from __future__ import annotations
 
 import math
+import os
 import sys
 
 import pygame
@@ -69,6 +70,94 @@ def fit_window_size(size, desktop=None):
     if desktop is not None:
         width, height = min(width, desktop[0]), min(height, desktop[1])
     return width, height
+
+
+def _configure_sdl_window(size, desktop=None):
+    """Ensure a windowed SDL2 window is unmaximized, resizable, and on-screen."""
+    try:
+        from pygame._sdl2.video import Window
+        sdl_win = Window.from_display_module()
+    except Exception:
+        return
+    try:
+        sdl_win.restore()
+    except Exception:
+        pass
+    try:
+        sdl_win.resizable = True
+    except Exception:
+        pass
+    try:
+        if tuple(sdl_win.size) != tuple(size):
+            sdl_win.size = tuple(size)
+    except Exception:
+        pass
+    if desktop is not None:
+        try:
+            dw, dh = desktop
+            w, h = size
+            pos_x = max(0, (dw - w) // 2)
+            pos_y = max(32, (dh - h) // 2)
+            sdl_win.position = (pos_x, pos_y)
+        except Exception:
+            pass
+
+
+def apply_display_mode(display_mode, window_size, desktop=None, caption=None):
+    """Reliably open or transition the Pygame window between fullscreen and windowed.
+
+    On Windows/SDL2, calling ``pygame.display.set_mode(size, RESIZABLE)`` directly
+    on an existing ``FULLSCREEN`` window can leave the window stuck in fullscreen
+    or borderless at desktop dimensions. Recreating the display subsystem on mode
+    transitions guarantees a clean native window with the requested size and flags.
+    """
+    want_fullscreen = display_mode == "fullscreen"
+    current = pygame.display.get_surface()
+    currently_fullscreen = bool(current is not None and (current.get_flags() & pygame.FULLSCREEN))
+
+    if current is not None and currently_fullscreen != want_fullscreen:
+        if not want_fullscreen:
+            os.environ["SDL_VIDEO_CENTERED"] = "1"
+        else:
+            os.environ.pop("SDL_VIDEO_CENTERED", None)
+        pygame.display.quit()
+        pygame.display.init()
+        if caption:
+            pygame.display.set_caption(caption)
+        current = None
+
+    resolved_desktop = desktop if desktop is not None else desktop_size()
+
+    if want_fullscreen:
+        os.environ.pop("SDL_VIDEO_CENTERED", None)
+        if current is not None and currently_fullscreen:
+            window = current
+        else:
+            window = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
+    else:
+        size = fit_window_size(window_size, resolved_desktop)
+        if current is None:
+            os.environ["SDL_VIDEO_CENTERED"] = "1"
+            window = pygame.display.set_mode(size, pygame.RESIZABLE)
+            _configure_sdl_window(size, resolved_desktop)
+        elif (tuple(current.get_size()) != tuple(size)
+              or not (current.get_flags() & pygame.RESIZABLE)):
+            _configure_sdl_window(size, resolved_desktop)
+            window = pygame.display.set_mode(size, pygame.RESIZABLE)
+            _configure_sdl_window(size, resolved_desktop)
+        else:
+            window = current
+
+    # Discard stale resize events queued by the old window teardown / mode switch.
+    try:
+        pygame.event.pump()
+        resize_events = [pygame.VIDEORESIZE]
+        if hasattr(pygame, "WINDOWSIZECHANGED"):
+            resize_events.append(pygame.WINDOWSIZECHANGED)
+        pygame.event.clear(resize_events)
+    except pygame.error:
+        pass
+    return pygame.display.get_surface() or window
 
 
 class Viewport:

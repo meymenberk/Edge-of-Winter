@@ -98,6 +98,9 @@ class GameServer:
         self.spawn_islands = {}
         self.spawn_cursor = 0
         self.spawn_pool = SpawnPool(world)
+        self.shared_spawn_island = None
+        self.shared_spawn_pos = None
+        self._init_shared_spawn()
         self.animal_system = AnimalSystem(world)
         self.quest_system = QuestSystem(world)
         self.enemy_ai = EnemyAISystem()
@@ -200,9 +203,76 @@ class GameServer:
         # Real elapsed time, shared by every client; slow growth is capped at 35%.
         return inflation_multiplier(time.monotonic() - self.start_time)
 
-    def allocate_spawn(self, player_id):
-        occupied = set(self.spawn_islands.values())
+    def _init_shared_spawn(self):
+        if self.shared_spawn_island is not None and self.shared_spawn_pos is not None:
+            return
+        boss_idx = getattr(self.world, 'boss_island_index', -1)
+        occupied = {boss_idx} if (
+            boss_idx >= 0 and any(idx != boss_idx for idx, _ in self.spawn_pool.entries)
+        ) else set()
         island_idx, spawn = self.spawn_pool.acquire(occupied)
+        self.shared_spawn_island = island_idx
+        self.shared_spawn_pos = tuple(spawn)
+
+    def _shared_spawn_position(self, player_id):
+        self._init_shared_spawn()
+        bx, by = self.shared_spawn_pos
+        island_idx = self.shared_spawn_island
+        rows = len(self.world.owners)
+        cols = len(self.world.owners[0]) if rows else 0
+        offsets = (
+            (0.0, 0.0),
+            (0.85, 0.0), (-0.85, 0.0), (0.0, 0.85), (0.0, -0.85),
+            (0.7, 0.7), (-0.7, 0.7), (0.7, -0.7), (-0.7, -0.7),
+            (1.4, 0.0), (-1.4, 0.0), (0.0, 1.4), (0.0, -1.4),
+            (1.2, 1.2), (-1.2, 1.2), (1.2, -1.2), (-1.2, -1.2),
+        )
+        valid = []
+        for ox, oy in offsets:
+            cx, cy = bx + ox, by + oy
+            tx, ty = int(cx), int(cy)
+            if (0 <= ty < rows and 0 <= tx < cols
+                    and self.world.owners[ty][tx] == island_idx
+                    and can_stand(self.world, cx, cy, False)):
+                valid.append((cx, cy))
+        if not valid:
+            return (bx, by)
+        other_positions = [
+            (p['x'], p['y']) for pid, p in self.players.items()
+            if pid != player_id
+        ]
+        if not other_positions:
+            self.spawn_cursor += 1
+            return valid[0]
+        start = self.spawn_cursor % len(valid)
+        ordered = valid[start:] + valid[:start]
+        for candidate in ordered:
+            if all(math.hypot(candidate[0] - ox, candidate[1] - oy) >= 0.65
+                   for ox, oy in other_positions):
+                self.spawn_cursor += 1
+                return candidate
+        self.spawn_cursor += 1
+        return max(
+            valid,
+            key=lambda pt: min(math.hypot(pt[0] - ox, pt[1] - oy) for ox, oy in other_positions),
+        )
+
+    def allocate_spawn(self, player_id):
+        """Place every joining player on the server's fixed initial starting island."""
+        spawn = self._shared_spawn_position(player_id)
+        self.spawn_islands[player_id] = self.shared_spawn_island
+        return self.shared_spawn_island, spawn
+
+    def allocate_respawn(self, player_id):
+        """Respawn a defeated player on a safe island, falling back to the shared start."""
+        occupied = set(self.spawn_islands.values())
+        boss_idx = getattr(self.world, 'boss_island_index', -1)
+        if boss_idx >= 0:
+            occupied.add(boss_idx)
+        try:
+            island_idx, spawn = self.spawn_pool.acquire(occupied)
+        except RuntimeError:
+            return self.allocate_spawn(player_id)
         self.spawn_islands[player_id] = island_idx
         return island_idx, spawn
 
@@ -780,7 +850,7 @@ class GameServer:
 
     def respawn_combat_player(self, player_id, player):
         self.spawn_islands.pop(player_id, None)
-        new_island, new_spawn = self.allocate_spawn(player_id)
+        new_island, new_spawn = self.allocate_respawn(player_id)
         player.update(x=new_spawn[0], y=new_spawn[1], sailing=False, sail_raised=True,
                       health=player.get('max_health', 8), spawn_confirmed=False,
                       spawn_revision=player.get('spawn_revision', 0) + 1,
