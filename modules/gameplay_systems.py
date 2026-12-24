@@ -170,17 +170,43 @@ class AnimalSystem:
                 and .09 <= self.world.heights[ty][tx] < .43
                 and (tx, ty) not in self.world.buildings and can_move(x, y))
 
+    @staticmethod
+    def _player_points(player):
+        if player is None:
+            return ()
+        if isinstance(player, dict):
+            if "x" in player and "y" in player:
+                return ((player["x"], player["y"]),)
+            return tuple(
+                (p["x"], p["y"]) for p in player.values()
+                if isinstance(p, dict) and "x" in p and "y" in p
+            )
+        if hasattr(player, "x") and hasattr(player, "y"):
+            return ((player.x, player.y),)
+        points = []
+        for entry in player:
+            if isinstance(entry, dict) and "x" in entry and "y" in entry:
+                points.append((entry["x"], entry["y"]))
+            elif hasattr(entry, "x") and hasattr(entry, "y"):
+                points.append((entry.x, entry.y))
+        return tuple(points)
+
     def update(self, dt, player, can_move):
         dt = min(.1, max(0.0, dt))
+        player_points = self._player_points(player)
         for animal in self.animals:
             if not animal.alive or animal.hit_flash > 0:
                 continue
             animal.decision_timer -= dt
             animal.idle_timer = max(0.0, animal.idle_timer - dt)
             animal.flee_timer = max(0.0, animal.flee_timer - dt)
-            distance_to_player = math.hypot(player.x - animal.x, player.y - animal.y)
-            if distance_to_player < 2.2 and animal.flee_timer <= 0:
-                self.flee(animal, player.x, player.y)
+            if player_points and animal.flee_timer <= 0:
+                nearest_x, nearest_y = min(
+                    player_points,
+                    key=lambda pt: math.hypot(pt[0] - animal.x, pt[1] - animal.y),
+                )
+                if math.hypot(nearest_x - animal.x, nearest_y - animal.y) < 2.2:
+                    self.flee(animal, nearest_x, nearest_y)
             if animal.decision_timer <= 0:
                 animal.decision_timer = self.rng.uniform(1.2, 3.4)
                 if animal.flee_timer <= 0 and self.rng.random() < .42:
@@ -558,54 +584,114 @@ class CombatSystem:
 class EnemyAISystem:
     """Type-aware pursuit, flanking, pack separation and telegraphed attacks."""
 
-    def update(self, dt, player, monsters, island_index, can_move):
-        attackers = []
-        active = [m for m in monsters if m.alive and m.island_index == island_index]
+    @staticmethod
+    def step_physics(monsters, dt, can_move=None):
+        """Decay hit flashes and integrate monster knockback/lunge velocities."""
+        dt = max(0.0, dt)
+        for monster in monsters:
+            monster.hit_flash = max(0.0, monster.hit_flash - dt)
+            if monster.alive and (abs(monster.vx) + abs(monster.vy)) > .01:
+                next_x = monster.x + monster.vx * dt
+                next_y = monster.y + monster.vy * dt
+                if can_move is None or can_move(next_x, monster.y):
+                    monster.x = next_x
+                else:
+                    monster.vx = 0.0
+                if can_move is None or can_move(monster.x, next_y):
+                    monster.y = next_y
+                else:
+                    monster.vy = 0.0
+            monster.vx *= max(0.0, 1.0 - 8.0 * dt)
+            monster.vy *= max(0.0, 1.0 - 8.0 * dt)
+
+    @staticmethod
+    def _eligible_target(player, default_id=None):
+        if player is None:
+            return None
+        if isinstance(player, dict):
+            if ("x" not in player or "y" not in player
+                    or not player.get("spawn_confirmed", True)
+                    or player.get("sailing", False)
+                    or player.get("boss_active", False)
+                    or player.get("health", 1) <= 0):
+                return None
+            return (player.get("id", default_id), float(player["x"]), float(player["y"]),
+                    player.get("island_index"))
+        if not (hasattr(player, "x") and hasattr(player, "y")):
+            return None
+        if (not getattr(player, "spawn_confirmed", True)
+                or getattr(player, "sailing", False)
+                or getattr(player, "boss_active", False)
+                or getattr(player, "health", 1) <= 0):
+            return None
+        return (getattr(player, "id", default_id), float(player.x), float(player.y),
+                getattr(player, "island_index", None))
+
+    def _step_island_monsters(self, dt, active, targets, can_move):
+        hits = []
         for enemy in active:
             enemy.attack_cooldown = max(0.0, enemy.attack_cooldown - dt)
             enemy.decision_timer -= dt
-            dx, dy = player.x - enemy.x, player.y - enemy.y
-            distance = max(.001, math.hypot(dx, dy))
-            nx, ny = dx / distance, dy / distance
-
-            if distance > enemy.awareness:
-                enemy.state = "returning" if math.hypot(enemy.x - enemy.home_x,
-                                                         enemy.y - enemy.home_y) > 2.0 else "idle"
-                target_dx, target_dy = enemy.home_x - enemy.x, enemy.home_y - enemy.y
-                target_len = max(.001, math.hypot(target_dx, target_dy))
-                move_x, move_y = target_dx / target_len, target_dy / target_len
-                speed = enemy.move_speed * .55
-            elif distance <= enemy.attack_range and enemy.attack_cooldown <= 0 and enemy.hit_flash <= 0:
-                enemy.state = "windup"
-                enemy.attack_timer += dt
-                if enemy.attack_timer >= enemy.attack_windup:
-                    enemy.attack_timer = 0.0
-                    enemy.attack_cooldown = .68 if enemy.kind == "thief" else .92
-                    enemy.vx, enemy.vy = nx * 5.5, ny * 5.5
-                    attackers.append(enemy)
-                continue
-            else:
+            if not targets:
                 enemy.attack_timer = max(0.0, enemy.attack_timer - dt * 1.8)
-                if enemy.decision_timer <= 0:
-                    enemy.decision_timer = .45 + (sum(ord(c) for c in enemy.id) % 25) / 100
-                    if enemy.kind in ("pirate", "bandit", "thief"):
-                        enemy.strafe_sign *= -1
+                home_dx, home_dy = enemy.home_x - enemy.x, enemy.home_y - enemy.y
+                home_dist = math.hypot(home_dx, home_dy)
+                if home_dist <= 2.0:
+                    enemy.state = "idle"
+                    continue
+                enemy.state = "returning"
+                target_len = max(.001, home_dist)
+                move_x, move_y = home_dx / target_len, home_dy / target_len
+                speed = enemy.move_speed * .55
+            else:
+                target_id, px, py = min(
+                    targets,
+                    key=lambda t: math.hypot(t[1] - enemy.x, t[2] - enemy.y),
+                )
+                dx, dy = px - enemy.x, py - enemy.y
+                distance = max(.001, math.hypot(dx, dy))
+                nx, ny = dx / distance, dy / distance
 
-                low_health = enemy.health <= max(1, enemy.max_health * .3)
-                if enemy.kind == "thief" and low_health and distance < 5.0:
-                    enemy.state, move_x, move_y = "retreat", -nx, -ny
-                    speed = enemy.move_speed * 1.2
-                elif enemy.kind in ("pirate", "bandit", "thief") and 1.8 < distance < 5.5:
-                    enemy.state = "flank"
-                    tangent_x, tangent_y = -ny * enemy.strafe_sign, nx * enemy.strafe_sign
-                    move_x, move_y = nx * .72 + tangent_x * .68, ny * .72 + tangent_y * .68
-                    move_len = max(.001, math.hypot(move_x, move_y))
-                    move_x, move_y = move_x / move_len, move_y / move_len
-                    speed = enemy.move_speed
+                if distance > enemy.awareness:
+                    home_dist = math.hypot(enemy.x - enemy.home_x, enemy.y - enemy.home_y)
+                    enemy.state = "returning" if home_dist > 2.0 else "idle"
+                    if enemy.state == "idle" and home_dist <= .2:
+                        continue
+                    target_dx, target_dy = enemy.home_x - enemy.x, enemy.home_y - enemy.y
+                    target_len = max(.001, math.hypot(target_dx, target_dy))
+                    move_x, move_y = target_dx / target_len, target_dy / target_len
+                    speed = enemy.move_speed * .55
+                elif distance <= enemy.attack_range and enemy.attack_cooldown <= 0 and enemy.hit_flash <= 0:
+                    enemy.state = "windup"
+                    enemy.attack_timer += dt
+                    if enemy.attack_timer >= enemy.attack_windup:
+                        enemy.attack_timer = 0.0
+                        enemy.attack_cooldown = .68 if enemy.kind == "thief" else .92
+                        enemy.vx, enemy.vy = nx * 5.5, ny * 5.5
+                        hits.append((enemy, target_id))
+                    continue
                 else:
-                    enemy.state, move_x, move_y = "chase", nx, ny
-                    charging = enemy.kind in ("wolf", "boar") and 2.0 < distance < 6.5
-                    speed = enemy.move_speed * (1.38 if charging else 1.0)
+                    enemy.attack_timer = max(0.0, enemy.attack_timer - dt * 1.8)
+                    if enemy.decision_timer <= 0:
+                        enemy.decision_timer = .45 + (sum(ord(c) for c in enemy.id) % 25) / 100
+                        if enemy.kind in ("pirate", "bandit", "thief"):
+                            enemy.strafe_sign *= -1
+
+                    low_health = enemy.health <= max(1, enemy.max_health * .3)
+                    if enemy.kind == "thief" and low_health and distance < 5.0:
+                        enemy.state, move_x, move_y = "retreat", -nx, -ny
+                        speed = enemy.move_speed * 1.2
+                    elif enemy.kind in ("pirate", "bandit", "thief") and 1.8 < distance < 5.5:
+                        enemy.state = "flank"
+                        tangent_x, tangent_y = -ny * enemy.strafe_sign, nx * enemy.strafe_sign
+                        move_x, move_y = nx * .72 + tangent_x * .68, ny * .72 + tangent_y * .68
+                        move_len = max(.001, math.hypot(move_x, move_y))
+                        move_x, move_y = move_x / move_len, move_y / move_len
+                        speed = enemy.move_speed
+                    else:
+                        enemy.state, move_x, move_y = "chase", nx, ny
+                        charging = enemy.kind in ("wolf", "boar") and 2.0 < distance < 6.5
+                        speed = enemy.move_speed * (1.38 if charging else 1.0)
 
             # Prevent a group from collapsing into one unreadable stack.
             repel_x = repel_y = 0.0
@@ -626,7 +712,59 @@ class EnemyAISystem:
                 enemy.x, enemy.y = tx, ty
                 enemy.facing = "right" if move_x >= 0 else "left"
                 enemy.walk_phase = (enemy.walk_phase + dt * speed * 5.0) % 2
-        return attackers
+        return hits
+
+    def update(self, dt, player, monsters, island_index, can_move):
+        active = [m for m in monsters if m.alive and m.island_index == island_index]
+        if not active:
+            return []
+        targets = []
+        if isinstance(player, (list, tuple)):
+            for idx, entry in enumerate(player):
+                parsed = self._eligible_target(entry, idx)
+                if parsed is not None and (parsed[3] is None or parsed[3] == island_index):
+                    targets.append((parsed[0], parsed[1], parsed[2]))
+        elif isinstance(player, dict) and not ("x" in player and "y" in player):
+            for pid, entry in player.items():
+                parsed = self._eligible_target(entry, pid)
+                if parsed is not None and (parsed[3] is None or parsed[3] == island_index):
+                    targets.append((parsed[0], parsed[1], parsed[2]))
+        else:
+            parsed = self._eligible_target(player)
+            if parsed is not None:
+                targets.append((parsed[0], parsed[1], parsed[2]))
+        hits = self._step_island_monsters(dt, active, targets, can_move)
+        return [enemy for enemy, _ in hits]
+
+    def update_multiplayer(self, dt, players, monsters, world_owners, can_move):
+        """Step all islands' monsters, targeting the nearest eligible player per island."""
+        rows = len(world_owners)
+        cols = len(world_owners[0]) if rows else 0
+        players_by_island = {}
+        items = players.items() if isinstance(players, dict) else enumerate(players)
+        for pid, entry in items:
+            parsed = self._eligible_target(entry, pid)
+            if parsed is None:
+                continue
+            target_id, px, py, explicit_island = parsed
+            if explicit_island is not None:
+                island_idx = explicit_island
+            else:
+                tx, ty = int(px), int(py)
+                island_idx = world_owners[ty][tx] if 0 <= ty < rows and 0 <= tx < cols else -1
+            if island_idx is not None and island_idx >= 0:
+                players_by_island.setdefault(island_idx, []).append((target_id, px, py))
+
+        monsters_by_island = {}
+        for monster in monsters:
+            if monster.alive:
+                monsters_by_island.setdefault(monster.island_index, []).append(monster)
+
+        all_hits = []
+        for island_idx, active in monsters_by_island.items():
+            targets = players_by_island.get(island_idx, ())
+            all_hits.extend(self._step_island_monsters(dt, active, targets, can_move))
+        return all_hits
 
 
 @dataclass
@@ -736,6 +874,94 @@ class NavalEncounterSystem:
                 hits += 1
         self.cannonballs = [ball for ball in self.cannonballs if ball["life"] > 0]
         return hits
+
+    def update_multiplayer(self, dt, players, is_water):
+        """Step ships and cannonballs against all active sailing players."""
+        sailing_targets = []
+        items = players.items() if isinstance(players, dict) else enumerate(players)
+        for pid, entry in items:
+            if isinstance(entry, dict):
+                if ("x" not in entry or "y" not in entry
+                        or not entry.get("spawn_confirmed", True)
+                        or not entry.get("sailing", False)
+                        or entry.get("boss_active", False)
+                        or entry.get("health", 1) <= 0):
+                    continue
+                sailing_targets.append((entry.get("id", pid), float(entry["x"]), float(entry["y"])))
+            elif (hasattr(entry, "x") and hasattr(entry, "y")
+                  and getattr(entry, "spawn_confirmed", True)
+                  and getattr(entry, "sailing", False)
+                  and not getattr(entry, "boss_active", False)
+                  and getattr(entry, "health", 1) > 0):
+                sailing_targets.append((getattr(entry, "id", pid), float(entry.x), float(entry.y)))
+
+        existing_balls = {id(ball) for ball in self.cannonballs}
+        ram_hits = set()
+        for ship in self.ships:
+            if not ship.alive:
+                continue
+            ship.attack_cooldown = max(0.0, ship.attack_cooldown - dt)
+            ship.hit_flash = max(0.0, ship.hit_flash - dt)
+            ship.decision_timer -= dt
+
+            nearest = None
+            nearest_dist = float("inf")
+            if ship.kind == "pirate" and sailing_targets:
+                for target in sailing_targets:
+                    dist = math.hypot(target[1] - ship.x, target[2] - ship.y)
+                    if dist < nearest_dist:
+                        nearest_dist = dist
+                        nearest = target
+
+            hunting = ship.kind == "pirate" and nearest is not None and nearest_dist < 18.0
+            if hunting:
+                _, px, py = nearest
+                dx, dy = px - ship.x, py - ship.y
+                ship.aggro_timer += dt
+                ship.target_angle = math.atan2(dy, dx)
+                speed = 3.35 if nearest_dist > 5.5 else 2.15
+                if nearest_dist < 9.0 and ship.attack_cooldown <= 0 and ship.aggro_timer + 1e-9 >= .8:
+                    length = max(.001, nearest_dist)
+                    self.cannonballs.append({"x": ship.x, "y": ship.y,
+                                             "vx": dx / length * 8.5, "vy": dy / length * 8.5,
+                                             "life": 2.2, "owner": ship.id})
+                    ship.attack_cooldown = 1.45
+            else:
+                ship.aggro_timer = 0.0
+                speed = ship.speed
+                if ship.decision_timer <= 0:
+                    ship.target_angle += self.rng.uniform(-1.0, 1.0)
+                    ship.decision_timer = self.rng.uniform(1.5, 4.0)
+
+            turn = (ship.target_angle - ship.angle + math.pi) % math.tau - math.pi
+            ship.angle += max(-1.3 * dt, min(1.3 * dt, turn))
+            tx = ship.x + math.cos(ship.angle) * speed * dt
+            ty = ship.y + math.sin(ship.angle) * speed * dt
+            if is_water(tx, ty):
+                ship.x, ship.y = tx, ty
+            else:
+                ship.target_angle += math.pi * (.65 + self.rng.random() * .7)
+                ship.decision_timer = .2
+
+            if ship.kind == "pirate" and sailing_targets:
+                for pid, px, py in sailing_targets:
+                    if math.hypot(px - ship.x, py - ship.y) < 1.0:
+                        ram_hits.add(pid)
+
+        cannon_hits = {}
+        for ball in self.cannonballs:
+            if id(ball) not in existing_balls:
+                continue
+            ball["x"] += ball["vx"] * dt
+            ball["y"] += ball["vy"] * dt
+            ball["life"] -= dt
+            for pid, px, py in sailing_targets:
+                if math.hypot(ball["x"] - px, ball["y"] - py) < .62:
+                    ball["life"] = 0
+                    cannon_hits[pid] = cannon_hits.get(pid, 0) + 1
+                    break
+        self.cannonballs = [ball for ball in self.cannonballs if ball["life"] > 0]
+        return {"cannon_hits": cannon_hits, "ram_hits": sorted(ram_hits, key=str)}
 
 
 @dataclass

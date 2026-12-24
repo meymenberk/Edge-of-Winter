@@ -49,9 +49,16 @@ class NetworkClient:
         self.kills = 0
         self.deaths = 0
         self.last_hit_by = None
+        self.last_damage_source = None
         self.pvp_supported = False
         self.animal_authority = False
+        self.enemy_authority = False
+        self.naval_authority = False
         self.animals = {}
+        self.monsters = {}
+        self.naval_ships = {}
+        self.naval_cannonballs = []
+        self.island_threats = {}
         self.world_loot = {}
         self.pickup_events = []
         self.pending_entity_attacks = {}
@@ -121,9 +128,20 @@ class NetworkClient:
                 self.kills = hello.get('kills', 0)
                 self.deaths = hello.get('deaths', 0)
                 self.last_hit_by = None
+                self.last_damage_source = None
                 self.pvp_supported = bool(hello.get('pvp', False))
                 self.animal_authority = bool(hello.get('animal_authority', False))
+                self.enemy_authority = bool(hello.get('enemy_authority', False))
+                self.naval_authority = bool(hello.get('naval_authority', self.enemy_authority))
                 self.animals = {a['id']: a for a in hello.get('animals', []) if isinstance(a, dict) and 'id' in a}
+                self.monsters = {m['id']: m for m in hello.get('monsters', []) if isinstance(m, dict) and 'id' in m}
+                naval_data = hello.get('naval', {}) or {}
+                self.naval_ships = {s['id']: s for s in naval_data.get('ships', []) if isinstance(s, dict) and 'id' in s}
+                self.naval_cannonballs = [dict(b) for b in naval_data.get('cannonballs', []) if isinstance(b, dict)]
+                self.island_threats = {
+                    int(k): dict(v) for k, v in (hello.get('island_threats', {}) or {}).items()
+                    if isinstance(v, dict)
+                }
                 self.world_loot = {d['id']: d for d in hello.get('world_loot', []) if isinstance(d, dict) and 'id' in d}
                 self.pickup_events = []
                 self.treant_progress_supported = bool(hello.get('treant_progress', False))
@@ -231,20 +249,40 @@ class NetworkClient:
             }
         return True
 
-    def entity_attack(self, target_id, kind, weapon_level=1):
-        if not self.animal_authority or kind not in ('normal', 'crouch', 'dash', 'bow'):
+    def entity_attack(self, target_id, kind, weapon_level=1, target_type=None,
+                      combo_step=1, power=1.0, attack_id=None, meta=None):
+        if kind not in ('normal', 'crouch', 'dash', 'bow'):
+            return False
+        if target_type == 'ship':
+            if not self.naval_authority:
+                return False
+        elif target_type == 'monster':
+            if not self.enemy_authority:
+                return False
+        elif not (self.animal_authority or self.enemy_authority):
             return False
         with self.lock:
             sequence = self.next_entity_sequence
             self.next_entity_sequence += 1
-            self.pending_entity_attacks[sequence] = {
-                'seq': sequence, 'target_id': str(target_id), 'kind': kind,
+            request = {
+                'seq': sequence,
+                'target_id': str(target_id),
+                'kind': kind,
                 'weapon_level': max(1, min(4, int(weapon_level))),
+                'combo_step': max(1, min(3, int(combo_step))),
+                'power': round(max(0.1, min(1.0, float(power))), 3),
             }
+            if target_type is not None:
+                request['target_type'] = str(target_type)
+            if attack_id is not None:
+                request['attack_id'] = str(attack_id)[:80]
+            if isinstance(meta, dict) and meta:
+                request['meta'] = dict(meta)
+            self.pending_entity_attacks[sequence] = request
         return True
 
     def pickup(self, drop_id):
-        if not self.animal_authority:
+        if not (self.animal_authority or self.enemy_authority):
             return False
         with self.lock:
             if drop_id in self.pending_pickups:
@@ -273,6 +311,7 @@ class NetworkClient:
                 actions = list(self.pending_trade_actions)
                 self.pending_trade_actions.clear()
                 payload.update(protocol=2, world_version=WORLD_VERSION,
+                               enemy_authority=self.enemy_authority,
                                harvests=([{'id': uid, 'seq': seq} for uid, seq in self.pending_harvests.items()]
                                          if self.spawn_confirmed else []),
                                captures=([{'island_index': idx, 'seq': seq} for idx, seq in self.pending_captures.items()]
@@ -342,6 +381,24 @@ class NetworkClient:
                             if 'animals' in response:
                                 self.animals = {a['id']: a for a in response.get('animals', [])
                                                 if isinstance(a, dict) and 'id' in a}
+                            if 'monsters' in response:
+                                self.monsters = {m['id']: m for m in response.get('monsters', [])
+                                                 if isinstance(m, dict) and 'id' in m}
+                            if 'naval' in response and isinstance(response.get('naval'), dict):
+                                naval_data = response['naval']
+                                self.naval_ships = {
+                                    s['id']: s for s in naval_data.get('ships', [])
+                                    if isinstance(s, dict) and 'id' in s
+                                }
+                                self.naval_cannonballs = [
+                                    dict(b) for b in naval_data.get('cannonballs', [])
+                                    if isinstance(b, dict)
+                                ]
+                            if 'island_threats' in response and isinstance(response.get('island_threats'), dict):
+                                self.island_threats = {
+                                    int(k): dict(v) for k, v in response['island_threats'].items()
+                                    if isinstance(v, dict)
+                                }
                             if 'world_loot' in response:
                                 self.world_loot = {d['id']: d for d in response.get('world_loot', [])
                                                    if isinstance(d, dict) and 'id' in d}
@@ -379,6 +436,8 @@ class NetworkClient:
                                 self.kills = response.get('kills', self.kills)
                                 self.deaths = response.get('deaths', self.deaths)
                                 self.last_hit_by = response.get('last_hit_by')
+                                if 'last_damage_source' in response:
+                                    self.last_damage_source = response.get('last_damage_source')
                         else:
                             self.other_players = response
                     if len(self.buffer) > 2_000_000:
@@ -407,9 +466,16 @@ class NetworkClient:
             self.pending_treant_actions.clear()
             self.pvp_supported = False
             self.animal_authority = False
+            self.enemy_authority = False
+            self.naval_authority = False
             self.animals = {}
+            self.monsters = {}
+            self.naval_ships = {}
+            self.naval_cannonballs = []
+            self.island_threats = {}
             self.world_loot = {}
             self.pickup_events = []
+            self.last_damage_source = None
             self.treant_progress_supported = False
             self.treant_boss_authority = False
             self.treant_progress = {}

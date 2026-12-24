@@ -2512,6 +2512,9 @@ class GameSession:
         self.spawn_revision = getattr(network, 'spawn_revision', 0) if network else 0
         self.network_combat_revision = getattr(network, 'combat_revision', 0) if network else 0
         self.network_deaths = getattr(network, 'deaths', 0) if network else 0
+        self.entity_attack_sequence = 0
+        self.current_swing_id = None
+        self.next_arrow_id = 1
 
         # Fonts
         self.font = PixelFont(24)
@@ -2522,6 +2525,10 @@ class GameSession:
         self.paused = False
         self.layout_view()
         self._last_boss_audio_state = None
+        if self.is_online():
+            self.sync_authoritative_animals()
+            self.sync_authoritative_enemies()
+            self.sync_authoritative_naval()
 
     def layout_view(self):
         """Anchor view-dependent UI to the current logical view size.
@@ -3000,9 +3007,23 @@ class GameSession:
             self.audio.stop_loop("fishing", 80)
 
         self._update_boss_audio()
-        if not self.paused and not self.boss_active:
+        if not self.is_simulation_paused() and not self.boss_active:
             self.audio.update_creatures(dt, self._creature_audio_entities(), self.player)
         self.audio.update(dt)
+
+    def is_online(self):
+        return bool(self.network and self.network.connected)
+
+    def is_simulation_paused(self):
+        return self.paused and not self.is_online()
+
+    def has_enemy_authority(self):
+        return bool(self.network and self.network.connected
+                    and getattr(self.network, 'enemy_authority', False))
+
+    def has_naval_authority(self):
+        return bool(self.network and self.network.connected
+                    and getattr(self.network, 'naval_authority', False))
 
     def my_player_id(self):
         if self.network and self.network.connected and self.network.id is not None:
@@ -3317,6 +3338,12 @@ class GameSession:
         if self.network and self.network.connected and getattr(self.network, 'animal_authority', False):
             for animal in self.animal_system.animals:
                 animal.hit_flash = max(0.0, animal.hit_flash - dt)
+        if self.has_enemy_authority():
+            for monster in self.quest_system.monsters:
+                monster.hit_flash = max(0.0, monster.hit_flash - dt)
+        if self.has_naval_authority():
+            for ship in self.naval.ships:
+                ship.hit_flash = max(0.0, ship.hit_flash - dt)
         for particle in self.impact_particles:
             particle["life"] -= dt
             particle["x"] += particle["vx"] * dt
@@ -3802,7 +3829,7 @@ class GameSession:
         return self.try_rescue_island()
 
     def update_island_income(self, dt):
-        if self.paused:
+        if self.is_simulation_paused():
             return
         self.income_timer -= dt
         if self.income_timer <= 0:
@@ -3906,11 +3933,14 @@ class GameSession:
         dx, dy = dx / length, dy / length
         stats = self.progression.stats("bow")
         self.inventory["Ok"] -= 1
+        arrow_attack_id = f"arr:{self.next_arrow_id}"
+        self.next_arrow_id += 1
         self.arrows.append({"x": self.player.x, "y": self.player.y,
                             "vx": dx * 12.0, "vy": dy * 12.0,
                             "life": 1.6 * stats.range_multiplier,
                             "damage": 2 + stats.damage_bonus,
-                            "weapon_level": stats.level})
+                            "weapon_level": stats.level,
+                            "attack_id": arrow_attack_id})
         self.facing = ("right" if dx > 0 else "left") if abs(dx) > abs(dy) else ("down" if dy > 0 else "up")
         self.arrow_cooldown = .38 / stats.attack_speed_multiplier
         self._play_sfx("bow_and_arrow", "combat", max_instances=2, restart_if_busy=True)
@@ -3936,22 +3966,44 @@ class GameSession:
                                        self.progression.levels["sword"]):
                 self.combat.hit_targets.add(target_key)
 
-    def update_network_animal_melee(self):
-        if not (self.network and self.network.connected
-                and getattr(self.network, 'animal_authority', False) and self.combat.attacking):
+    def update_network_entity_melee(self):
+        if not (self.network and self.network.connected and self.combat.attacking):
+            return
+        animals_authoritative = bool(getattr(self.network, 'animal_authority', False))
+        enemies_authoritative = self.has_enemy_authority()
+        if not (animals_authoritative or enemies_authoritative):
             return
         attack = self.combat.attack_profile()
         if not (attack["active"][0] <= self.combat.timer <= attack["active"][1]):
             return
         x, y, w, h = self.combat.hitbox(self.player, self.facing)
-        for animal in self.animal_system.animals:
-            target_key = f"animal:{animal.id}"
-            if (not animal.alive or target_key in self.combat.hit_targets
-                    or not (x <= animal.x <= x + w and y <= animal.y <= y + h)):
-                continue
-            if self.network.entity_attack(animal.id, self.combat.attack_kind,
-                                          self.progression.levels["sword"]):
-                self.combat.hit_targets.add(target_key)
+        sword_level = self.progression.levels["sword"]
+        if animals_authoritative:
+            for animal in self.animal_system.animals:
+                target_key = f"animal:{animal.id}"
+                if (not animal.alive or target_key in self.combat.hit_targets
+                        or not (x <= animal.x <= x + w and y <= animal.y <= y + h)):
+                    continue
+                if self.network.entity_attack(
+                        animal.id, self.combat.attack_kind, sword_level,
+                        target_type="animal", combo_step=self.combat.combo_step,
+                        power=self.combat.attack_power, attack_id=self.current_swing_id):
+                    self.combat.hit_targets.add(target_key)
+        if enemies_authoritative:
+            for monster in self.quest_system.monsters:
+                target_key = f"monster:{monster.id}"
+                if (not monster.alive or target_key in self.combat.hit_targets
+                        or not (x <= monster.x <= x + w and y <= monster.y <= y + h)):
+                    continue
+                if self.network.entity_attack(
+                        monster.id, self.combat.attack_kind, sword_level,
+                        target_type="monster", combo_step=self.combat.combo_step,
+                        power=self.combat.attack_power, attack_id=self.current_swing_id):
+                    self.combat.hit_targets.add(target_key)
+
+    def update_network_animal_melee(self):
+        """Compatibility alias for authoritative entity melee intents."""
+        self.update_network_entity_melee()
 
     def hit_remote_player_with_arrow(self, arrow):
         if not (self.network and self.network.connected):
@@ -3974,7 +4026,11 @@ class GameSession:
         self.arrow_cooldown = max(0.0, self.arrow_cooldown - dt)
         animals_authoritative = bool(self.network and self.network.connected
                                      and getattr(self.network, 'animal_authority', False))
-        targets = self.quest_system.monsters + ([] if animals_authoritative else self.animal_system.animals)
+        enemies_authoritative = self.has_enemy_authority()
+        was_attacking = self.combat.attacking
+        prev_timer = self.combat.timer
+        targets = (([] if enemies_authoritative else self.quest_system.monsters)
+                   + ([] if animals_authoritative else self.animal_system.animals))
         hits = self.combat.update(dt, self.player, self.facing, targets,
                                   self.handle_entity_defeated,
                                   lambda x, y, entity: (
@@ -3982,13 +4038,18 @@ class GameSession:
                                           entity, x, y, lambda px, py: can_stand(self.world, px, py, False))
                                       if entity.kind in ("sheep", "cow")
                                       else can_stand(self.world, x, y, False)))
+        if self.combat.attacking and (not was_attacking or self.combat.timer < prev_timer):
+            self.entity_attack_sequence += 1
+            self.current_swing_id = f"sw:{self.entity_attack_sequence}"
+        elif not self.combat.attacking:
+            self.current_swing_id = None
         for target, damage, defeated in hits:
             self.spawn_impact(target.x, target.y, 8 if defeated else 5)
             self.award_combat_xp(1 if target.kind in ("sheep", "cow") else max(1, damage), target.kind)
             if target.kind in ("sheep", "cow") and target.alive:
                 self.animal_system.flee(target, self.player.x, self.player.y)
         self.update_tree_sword_hits()
-        self.update_network_animal_melee()
+        self.update_network_entity_melee()
         lunge = self.combat.consume_lunge()
         if lunge:
             lunge_dx, lunge_dy = {"up": (0, -1), "down": (0, 1), "left": (-1, 0),
@@ -4000,45 +4061,52 @@ class GameSession:
         self.update_pvp_melee()
         if self.execution is not None:
             return
-        px, py = int(self.player.x), int(self.player.y)
-        player_island = self.world.owners[py][px] if 0 <= px < COLS and 0 <= py < ROWS else -1
-        attackers = self.enemy_ai.update(
-            dt, self.player, self.quest_system.monsters, player_island,
-            lambda x, y: can_stand(self.world, x, y, False))
-        if attackers and self.damage_cooldown <= 0:
-            strongest = max(attackers, key=lambda enemy: enemy.damage)
-            self.health -= strongest.damage
-            self.damage_cooldown = .62
-            self.player_hit_flash = .16
-            push = pygame.Vector2(self.player.x - strongest.x, self.player.y - strongest.y)
-            if push.length_squared() > .001:
-                self.player_knockback = push.normalize() * 5.2
-            self.spawn_impact(self.player.x, self.player.y, 5)
-            self.add_toast(tr("toast.creature_hit", creature=creature_name(strongest.kind),
-                              damage=strongest.damage),
-                           color=(255, 115, 95))
-            # Gathering windows lock movement; an attack interrupts them so the
-            # player can fight back instead of standing helpless.
-            for activity in (self.wood_game, self.stone_game, self.grain_game):
-                if activity.active and getattr(activity, "state", None) != "FALL":
-                    activity.close()
+        if not enemies_authoritative:
+            px, py = int(self.player.x), int(self.player.y)
+            player_island = self.world.owners[py][px] if 0 <= px < COLS and 0 <= py < ROWS else -1
+            attackers = self.enemy_ai.update(
+                dt, self.player, self.quest_system.monsters, player_island,
+                lambda x, y: can_stand(self.world, x, y, False))
+            if attackers and self.damage_cooldown <= 0:
+                strongest = max(attackers, key=lambda enemy: enemy.damage)
+                self.health -= strongest.damage
+                self.damage_cooldown = .62
+                self.player_hit_flash = .16
+                push = pygame.Vector2(self.player.x - strongest.x, self.player.y - strongest.y)
+                if push.length_squared() > .001:
+                    self.player_knockback = push.normalize() * 5.2
+                self.spawn_impact(self.player.x, self.player.y, 5)
+                self.add_toast(tr("toast.creature_hit", creature=creature_name(strongest.kind),
+                                  damage=strongest.damage),
+                               color=(255, 115, 95))
+                # Gathering windows lock movement; an attack interrupts them so the
+                # player can fight back instead of standing helpless.
+                for activity in (self.wood_game, self.stone_game, self.grain_game):
+                    if activity.active and getattr(activity, "state", None) != "FALL":
+                        activity.close()
         for arrow in self.arrows:
             arrow["x"] += arrow["vx"] * dt
             arrow["y"] += arrow["vy"] * dt
             arrow["life"] -= dt
             for enemy in self.quest_system.monsters:
                 if enemy.alive and math.hypot(arrow["x"] - enemy.x, arrow["y"] - enemy.y) < .55:
-                    damage = arrow.get("damage", 2)
-                    enemy.health -= damage
-                    enemy.hit_flash = .16
-                    arrow["life"] = 0
-                    self.spawn_impact(enemy.x, enemy.y, 5)
-                    self.award_combat_xp(damage, enemy.kind)
-                    if enemy.health <= 0:
-                        enemy.alive = False
-                        if not enemy.death_handled:
-                            enemy.death_handled = True
-                            self.handle_monster_defeated(enemy)
+                    if enemies_authoritative:
+                        if self.network.entity_attack(
+                                enemy.id, "bow", arrow.get("weapon_level", 1),
+                                target_type="monster", attack_id=arrow.get("attack_id")):
+                            arrow["life"] = 0
+                    else:
+                        damage = arrow.get("damage", 2)
+                        enemy.health -= damage
+                        enemy.hit_flash = .16
+                        arrow["life"] = 0
+                        self.spawn_impact(enemy.x, enemy.y, 5)
+                        self.award_combat_xp(damage, enemy.kind)
+                        if enemy.health <= 0:
+                            enemy.alive = False
+                            if not enemy.death_handled:
+                                enemy.death_handled = True
+                                self.handle_monster_defeated(enemy)
                     break
             if arrow["life"] > 0 and not animals_authoritative:
                 for animal in self.animal_system.animals:
@@ -4060,13 +4128,15 @@ class GameSession:
             elif arrow["life"] > 0 and animals_authoritative:
                 for animal in self.animal_system.animals:
                     if animal.alive and math.hypot(arrow["x"] - animal.x, arrow["y"] - animal.y) < .62:
-                        if self.network.entity_attack(animal.id, "bow", arrow.get("weapon_level", 1)):
+                        if self.network.entity_attack(
+                                animal.id, "bow", arrow.get("weapon_level", 1),
+                                target_type="animal", attack_id=arrow.get("attack_id")):
                             arrow["life"] = 0
                         break
             if arrow["life"] > 0:
                 self.hit_remote_player_with_arrow(arrow)
         self.arrows = [arrow for arrow in self.arrows if arrow["life"] > 0]
-        if self.health <= 0:
+        if self.health <= 0 and not enemies_authoritative:
             self.health = self.max_health
             self.arrows.clear()
             self.add_toast(tr("toast.fainted"), color=(255, 110, 90))
@@ -4076,17 +4146,26 @@ class GameSession:
                                       lambda x, y: can_stand(self.world, x, y, False))
         self.apply_player_knockback(dt)
 
+    def _extrapolate_authoritative_cannonballs(self, dt):
+        for ball in self.naval.cannonballs:
+            ball["x"] += ball.get("vx", 0.0) * dt
+            ball["y"] += ball.get("vy", 0.0) * dt
+
     def update_naval_combat(self, dt):
         self.damage_cooldown = max(0.0, self.damage_cooldown - dt)
         self.arrow_cooldown = max(0.0, self.arrow_cooldown - dt)
-        hits = self.naval.update(dt, self.player, self.is_sailing,
-                                 lambda x, y: can_stand(self.world, x, y, True))
-        if hits and self.damage_cooldown <= 0:
-            damage = min(4, hits * 2)
-            self.health -= damage
-            self.damage_cooldown = .75
-            self.boat_speed *= .45
-            self.add_toast(tr("toast.cannonball", damage=damage), color=(255, 95, 75))
+        naval_authoritative = self.has_naval_authority()
+        if not naval_authoritative:
+            hits = self.naval.update(dt, self.player, self.is_sailing,
+                                     lambda x, y: can_stand(self.world, x, y, True))
+            if hits and self.damage_cooldown <= 0:
+                damage = min(4, hits * 2)
+                self.health -= damage
+                self.damage_cooldown = .75
+                self.boat_speed *= .45
+                self.add_toast(tr("toast.cannonball", damage=damage), color=(255, 95, 75))
+        else:
+            self._extrapolate_authoritative_cannonballs(dt)
 
         for arrow in self.arrows:
             arrow["x"] += arrow["vx"] * dt
@@ -4095,35 +4174,42 @@ class GameSession:
             for ship in self.naval.ships:
                 if (ship.alive and ship.kind == "pirate"
                         and math.hypot(arrow["x"] - ship.x, arrow["y"] - ship.y) < .85):
-                    ship.health -= arrow.get("damage", 2)
-                    ship.hit_flash = .16
-                    arrow["life"] = 0
-                    if ship.health <= 0:
-                        ship.alive = False
-                        self.add_resource(self.loot_rng.choice(("Odun", "Tas", "Balik")), 3)
-                        self.add_toast(tr("toast.pirate_sunk"), color=(255, 210, 90))
+                    if naval_authoritative:
+                        if self.network.entity_attack(
+                                ship.id, "bow", arrow.get("weapon_level", 1),
+                                target_type="ship", attack_id=arrow.get("attack_id")):
+                            arrow["life"] = 0
+                    else:
+                        ship.health -= arrow.get("damage", 2)
+                        ship.hit_flash = .16
+                        arrow["life"] = 0
+                        if ship.health <= 0:
+                            ship.alive = False
+                            self.add_resource(self.loot_rng.choice(("Odun", "Tas", "Balik")), 3)
+                            self.add_toast(tr("toast.pirate_sunk"), color=(255, 210, 90))
                     break
             if arrow["life"] > 0:
                 self.hit_remote_player_with_arrow(arrow)
         self.arrows = [arrow for arrow in self.arrows if arrow["life"] > 0]
 
-        for ship in self.naval.ships:
-            if (ship.alive and ship.kind == "pirate"
-                    and math.hypot(self.player.x - ship.x, self.player.y - ship.y) < 1.0
-                    and self.damage_cooldown <= 0):
-                self.health -= 1
-                self.damage_cooldown = .7
-                self.boat_speed *= -.25
-                self.add_toast(tr("toast.pirate_ram"), color=(255, 105, 85))
-                break
+        if not naval_authoritative:
+            for ship in self.naval.ships:
+                if (ship.alive and ship.kind == "pirate"
+                        and math.hypot(self.player.x - ship.x, self.player.y - ship.y) < 1.0
+                        and self.damage_cooldown <= 0):
+                    self.health -= 1
+                    self.damage_cooldown = .7
+                    self.boat_speed *= -.25
+                    self.add_toast(tr("toast.pirate_ram"), color=(255, 105, 85))
+                    break
 
-        if self.health <= 0:
-            self.health = self.max_health
-            self.arrows.clear()
-            self.is_sailing = False
-            self.boat_speed = 0.0
-            self.add_toast(tr("toast.boat_sunk"), color=(255, 100, 85))
-            self.respawn_player()
+            if self.health <= 0:
+                self.health = self.max_health
+                self.arrows.clear()
+                self.is_sailing = False
+                self.boat_speed = 0.0
+                self.add_toast(tr("toast.boat_sunk"), color=(255, 100, 85))
+                self.respawn_player()
 
     def trade_with_merchant_ship(self):
         merchant = self.naval.nearby_merchant(self.player)
@@ -4164,7 +4250,7 @@ class GameSession:
         self.leaves.clear()
 
     def ambient_leaves_enabled(self):
-        return not (self.paused or self.map_open or self.inventory_open or self.trade_open
+        return not (self.is_simulation_paused() or self.map_open or self.inventory_open or self.trade_open
                     or self.cooking_open
                     or self.dialogue.active or self.execution is not None
                     or self.fishing.active or self.fishing.zoom_level > 1.01
@@ -4425,6 +4511,9 @@ class GameSession:
                     self.map_open = False
                 else:
                     self.paused = True
+                    self.moving = False
+                    self.dash_timer = 0.0
+                    self.held_direction_keys.clear()
             elif event.key == self.INTERACT_KEY and not self.map_open and self.is_sailing:
                 self.trade_with_merchant_ship()
             elif event.key == self.INTERACT_KEY and not self.map_open and not self.is_sailing:
@@ -4524,34 +4613,39 @@ class GameSession:
                     game.close()
 
     def sync_authoritative_animals(self):
-        if not (self.network and self.network.connected
-                and getattr(self.network, 'animal_authority', False)):
+        if not (self.network and self.network.connected):
+            return
+        animals_auth = bool(getattr(self.network, 'animal_authority', False))
+        enemies_auth = self.has_enemy_authority()
+        if not (animals_auth or enemies_auth):
             return
         with self.network.lock:
-            snapshots = {uid: dict(data) for uid, data in self.network.animals.items()}
+            snapshots = ({uid: dict(data) for uid, data in self.network.animals.items()}
+                         if animals_auth else {})
             world_loot = {uid: dict(data) for uid, data in self.network.world_loot.items()}
             pickup_events = list(self.network.pickup_events)
             self.network.pickup_events.clear()
-        by_id = {animal.id: animal for animal in self.animal_system.animals}
-        for uid, data in snapshots.items():
-            animal = by_id.get(uid)
-            if animal is None:
-                continue
-            old_health, old_alive = animal.health, animal.alive
-            animal.x = float(data.get('x', animal.x))
-            animal.y = float(data.get('y', animal.y))
-            animal.health = int(data.get('health', animal.health))
-            animal.max_health = int(data.get('max_health', animal.max_health))
-            animal.alive = bool(data.get('alive', animal.alive))
-            animal.facing = data.get('facing', animal.facing)
-            animal.walk_phase = float(data.get('walk_phase', animal.walk_phase))
-            if animal.health < old_health:
-                animal.hit_flash = .16
-                self.spawn_impact(animal.x, animal.y, 7 if not animal.alive else 5)
-            if old_alive and not animal.alive:
-                animal.death_handled = True
+        if animals_auth:
+            by_id = {animal.id: animal for animal in self.animal_system.animals}
+            for uid, data in snapshots.items():
+                animal = by_id.get(uid)
+                if animal is None:
+                    continue
+                old_health, old_alive = animal.health, animal.alive
+                animal.x = float(data.get('x', animal.x))
+                animal.y = float(data.get('y', animal.y))
+                animal.health = int(data.get('health', animal.health))
+                animal.max_health = int(data.get('max_health', animal.max_health))
+                animal.alive = bool(data.get('alive', animal.alive))
+                animal.facing = data.get('facing', animal.facing)
+                animal.walk_phase = float(data.get('walk_phase', animal.walk_phase))
+                if animal.health < old_health:
+                    animal.hit_flash = .16
+                    self.spawn_impact(animal.x, animal.y, 7 if not animal.alive else 5)
+                if old_alive and not animal.alive:
+                    animal.death_handled = True
 
-        # Server-owned animal meat coexists with local enemy drops.
+        # Server-owned loot drops coexist with any legacy local drops.
         local_drops = [drop for drop in self.loot_drops if not drop.authoritative]
         existing = {drop.id: drop for drop in self.loot_drops if drop.authoritative}
         synced = []
@@ -4570,6 +4664,84 @@ class GameSession:
             item, count = event.get('item'), event.get('count', 0)
             if isinstance(item, str) and isinstance(count, int) and count > 0:
                 self.add_resource(item, count)
+            if event.get('reason') == 'pirate_sunk':
+                self.add_toast(tr("toast.pirate_sunk"), color=(255, 210, 90))
+
+    def sync_authoritative_enemies(self):
+        if not self.has_enemy_authority():
+            return
+        with self.network.lock:
+            snapshots = {uid: dict(data) for uid, data in self.network.monsters.items()}
+            island_threats = {int(k): dict(v) for k, v in self.network.island_threats.items()}
+            net_owners = dict(self.network.island_owners)
+        by_id = {monster.id: monster for monster in self.quest_system.monsters}
+        for uid, data in snapshots.items():
+            monster = by_id.get(uid)
+            if monster is None:
+                continue
+            old_health, old_alive = monster.health, monster.alive
+            monster.x = float(data.get('x', monster.x))
+            monster.y = float(data.get('y', monster.y))
+            monster.health = int(data.get('health', monster.health))
+            monster.max_health = int(data.get('max_health', monster.max_health))
+            monster.alive = bool(data.get('alive', monster.alive))
+            monster.state = data.get('state', monster.state)
+            monster.attack_timer = float(data.get('attack_timer', monster.attack_timer))
+            monster.attack_windup = float(data.get('attack_windup', monster.attack_windup))
+            monster.facing = data.get('facing', monster.facing)
+            monster.walk_phase = float(data.get('walk_phase', monster.walk_phase))
+            if monster.health < old_health:
+                monster.hit_flash = .16
+                self.spawn_impact(monster.x, monster.y, 8 if not monster.alive else 5)
+            if old_alive and not monster.alive:
+                monster.death_handled = True
+                self.processed_deaths.add(monster.id)
+
+        for quest in self.quest_system.quests.values():
+            idx = quest.island_index
+            if idx in self.island_owners or idx in net_owners:
+                quest.progress = quest.required
+                quest.state = "completed"
+                continue
+            threat = island_threats.get(idx)
+            if threat is not None:
+                defeated = max(0, min(quest.required, int(threat.get('defeated', 0))))
+                cleared = bool(threat.get('cleared', defeated >= quest.required))
+            else:
+                island_monsters = [m for m in self.quest_system.monsters if m.island_index == idx]
+                alive = sum(1 for m in island_monsters if m.alive)
+                cleared = alive == 0
+                defeated = quest.required if cleared else min(quest.required, len(island_monsters) - alive)
+            quest.progress = defeated
+            if cleared:
+                if quest.state in ("available", "active"):
+                    quest.state = "ready"
+            elif quest.state == "ready":
+                quest.state = "active"
+
+    def sync_authoritative_naval(self):
+        if not self.has_naval_authority():
+            return
+        with self.network.lock:
+            ship_snapshots = {uid: dict(data) for uid, data in self.network.naval_ships.items()}
+            cannonballs = [dict(b) for b in self.network.naval_cannonballs]
+        by_id = {ship.id: ship for ship in self.naval.ships}
+        for uid, data in ship_snapshots.items():
+            ship = by_id.get(uid)
+            if ship is None:
+                continue
+            old_health = ship.health
+            ship.x = float(data.get('x', ship.x))
+            ship.y = float(data.get('y', ship.y))
+            ship.angle = float(data.get('angle', ship.angle))
+            ship.health = int(data.get('health', ship.health))
+            ship.max_health = int(data.get('max_health', ship.max_health))
+            ship.alive = bool(data.get('alive', ship.alive))
+            ship.aggro_timer = float(data.get('aggro_timer', ship.aggro_timer))
+            if ship.health < old_health:
+                ship.hit_flash = .16
+                self.spawn_impact(ship.x, ship.y, 7 if not ship.alive else 5)
+        self.naval.cannonballs = cannonballs
 
     def update_characters(self, dt, speed=4.5):
         self.player_animation.update(dt, self.moving and not self.is_sailing and not self.paused,
@@ -4608,7 +4780,7 @@ class GameSession:
                 remote_combat.attack_kind = None
 
     def update(self, dt: float, logical_mouse_pos: tuple):
-        if not self.paused:
+        if not self.is_simulation_paused():
             self.game_time += max(0.0, dt)
         self._tick_autosave(dt)
         self.update_sage(dt)
@@ -4624,7 +4796,7 @@ class GameSession:
             return
         if self.paused:
             self.moving = False
-        # Pump shared resources even while the pause modal is open.
+        # Pump shared resources and snapshots even while the pause modal is open.
         self.sync_resources(dt)
         self.net_timer += dt
         if self.net_timer >= 0.05 and self.network:
@@ -4644,12 +4816,19 @@ class GameSession:
                 self.toasts = [toast for toast in self.toasts if toast.update(dt)]
                 return
         self.sync_authoritative_animals()
+        self.sync_authoritative_enemies()
+        self.sync_authoritative_naval()
         if (self.network and self.network.connected
                 and getattr(self.network, 'spawn_revision', 0) > self.spawn_revision):
             with self.network.lock:
+                damage_source = getattr(self.network, 'last_damage_source', None)
                 if self.network.deaths > self.network_deaths:
                     self.add_toast(tr("toast.player_defeated_you", pid=self.network.last_hit_by),
                                    color=(255, 95, 90))
+                elif isinstance(damage_source, dict) and damage_source.get('type') == 'monster':
+                    self.add_toast(tr("toast.fainted"), color=(255, 110, 90))
+                elif isinstance(damage_source, dict) and damage_source.get('type') in ('cannonball', 'pirate_ram'):
+                    self.add_toast(tr("toast.boat_sunk"), color=(255, 100, 85))
                 self.network_deaths = self.network.deaths
                 self.player.update(self.network.spawn)
                 self.spawn_island = self.network.spawn_island
@@ -4657,25 +4836,54 @@ class GameSession:
                 self.previous_pos = tuple(self.player)
                 self.cam_x, self.cam_y = get_local_camera(self.player)
                 self.health = self.max_health
+                self.arrows.clear()
                 self.is_sailing = False
+                self.boat_speed = 0.0
+                self.turn_speed = 0.0
                 self.sail_raised = True
         if (self.network and self.network.connected
                 and getattr(self.network, 'combat_revision', 0) > self.network_combat_revision):
             with self.network.lock:
                 old_health = self.health
+                old_xp = self.combat_xp
                 self.health = min(self.health, self.network.health)
-                self.combat_xp = max(self.combat_xp, getattr(self.network, 'combat_xp', 0))
+                server_xp = getattr(self.network, 'combat_xp', 0)
                 self.network_combat_revision = self.network.combat_revision
                 attacker = self.network.last_hit_by
-                if self.health < old_health:
-                    authoritative = getattr(self.network, 'authoritative_position', None)
-                    if authoritative:
-                        self.player.update(authoritative)
-                    self.damage_cooldown = max(self.damage_cooldown, .45)
-                    self.player_hit_flash = .16
-                    self.add_toast(tr("toast.player_hit_you", pid=attacker, damage=old_health - self.health),
+                damage_source = getattr(self.network, 'last_damage_source', None)
+                authoritative = getattr(self.network, 'authoritative_position', None)
+            if server_xp > old_xp:
+                self.award_combat_xp(server_xp - old_xp, "enemy")
+                self.combat_xp = max(self.combat_xp, server_xp)
+            if self.health < old_health:
+                damage_taken = (damage_source.get('damage', old_health - self.health)
+                                if isinstance(damage_source, dict) else (old_health - self.health))
+                source_type = damage_source.get('type') if isinstance(damage_source, dict) else None
+                if source_type not in ('cannonball', 'pirate_ram') and authoritative and not self.is_sailing:
+                    self.player.update(authoritative)
+                self.damage_cooldown = max(self.damage_cooldown, .45)
+                self.player_hit_flash = .16
+                self.spawn_impact(self.player.x, self.player.y, 5)
+                if source_type == 'monster':
+                    self.add_toast(
+                        tr("toast.creature_hit",
+                           creature=creature_name(damage_source.get('kind', 'monster')),
+                           damage=damage_taken),
+                        color=(255, 115, 95),
+                    )
+                    for activity in (self.wood_game, self.stone_game, self.grain_game):
+                        if activity.active and getattr(activity, "state", None) != "FALL":
+                            activity.close()
+                elif source_type == 'cannonball':
+                    self.boat_speed *= .45
+                    self.add_toast(tr("toast.cannonball", damage=damage_taken), color=(255, 95, 75))
+                elif source_type == 'pirate_ram':
+                    self.boat_speed *= -.25
+                    self.add_toast(tr("toast.pirate_ram"), color=(255, 105, 85))
+                else:
+                    self.add_toast(tr("toast.player_hit_you", pid=attacker, damage=damage_taken),
                                    color=(255, 95, 90))
-        if self.paused:
+        if self.is_simulation_paused():
             self.update_characters(dt)
             self._update_audio(dt)
             return
@@ -4701,8 +4909,11 @@ class GameSession:
         self.quest_system.update_npc_animations(dt)
         if not self.is_sailing and not self.map_open and not self.dialogue.active and not self.cooking_open:
             self.update_world_combat(dt)
-            self.naval.update(dt, self.player, False,
-                              lambda x, y: can_stand(self.world, x, y, True))
+            if not self.has_naval_authority():
+                self.naval.update(dt, self.player, False,
+                                  lambda x, y: can_stand(self.world, x, y, True))
+            else:
+                self._extrapolate_authoritative_cannonballs(dt)
         elif self.is_sailing and not self.map_open:
             self.update_naval_combat(dt)
 
@@ -4711,11 +4922,11 @@ class GameSession:
         self.cam_x += (target_cam_x - self.cam_x) * 4 * dt
         self.cam_y += (target_cam_y - self.cam_y) * 4 * dt
 
-        # Player Movement
+        # Player Movement (blocked while the pause overlay is open)
         any_minigame = (self.fishing.active or self.grain_game.active or self.stone_game.active
                         or self.wood_game.active or self.dialogue.active or self.cooking_open
                         or self.execution is not None)
-        if not self.map_open and not any_minigame:
+        if not self.map_open and not any_minigame and not self.paused:
             if self.is_sailing:
                 self.update_wind_sailing(dt, logical_mouse_pos)
                 drag = 0.995 if self.sail_raised else 0.985
@@ -4750,6 +4961,9 @@ class GameSession:
             if port is not None and distance < 1.4 and self.port_trigger_ready and not self.is_sailing:
                 self.fishing.open(port, self.player)
                 self.port_trigger_ready = False
+        elif self.paused and self.is_sailing:
+            self.boat_speed *= 0.90 ** (dt * 60.0)
+            self.turn_speed = 0.0
 
         if not self.map_open:
             mx, my = logical_mouse_pos
@@ -4776,11 +4990,16 @@ class GameSession:
 
         dx = self.player.x - self.previous_pos[0]
         dy = self.player.y - self.previous_pos[1]
-        self.moving = abs(dx) + abs(dy) > 0.0001
-        if self.moving:
-            self.facing = ("right" if dx > 0 else "left") if abs(dx) > abs(dy) else ("down" if dy > 0 else "up")
-        self.previous_pos = (self.player.x, self.player.y)
-        self.update_characters(dt, math.hypot(dx, dy) / max(dt, 1e-6))
+        if self.paused:
+            self.moving = False
+            self.previous_pos = (self.player.x, self.player.y)
+            self.update_characters(dt, 0.0)
+        else:
+            self.moving = abs(dx) + abs(dy) > 0.0001
+            if self.moving:
+                self.facing = ("right" if dx > 0 else "left") if abs(dx) > abs(dy) else ("down" if dy > 0 else "up")
+            self.previous_pos = (self.player.x, self.player.y)
+            self.update_characters(dt, math.hypot(dx, dy) / max(dt, 1e-6))
 
         # Update Island Income, floating text & toasts
         self.update_island_income(dt)

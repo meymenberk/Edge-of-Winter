@@ -8,6 +8,7 @@ import argparse
 import errno
 import json
 import math
+import random
 import socket
 import sys
 import threading
@@ -17,7 +18,7 @@ from types import SimpleNamespace
 from modules.worldgen import WORLD_VERSION, SpawnPool, can_stand, make_world, stable_random
 from modules.economy import inflation_multiplier
 from modules.settings import stable_seed
-from modules.gameplay_systems import AnimalSystem
+from modules.gameplay_systems import AnimalSystem, EnemyAISystem, NavalEncounterSystem, QuestSystem
 from modules.treant_boss import (BOSS_DAMAGED, ENCOUNTER_COMPLETED, PLAYER_HIT,
                                  BossPlayerState, EncounterResult, PlayerAttack,
                                  TreantBossEncounter, TreantConfig)
@@ -25,6 +26,7 @@ from modules.treant_boss import (BOSS_DAMAGED, ENCOUNTER_COMPLETED, PLAYER_HIT,
 HOST = '127.0.0.1'
 PORT = 5555
 WORLD_SEED = 42
+TICK_RATE = 30.0
 
 STATE_STOPPED = 'stopped'
 STATE_STARTING = 'starting'
@@ -82,7 +84,7 @@ class ResourceAuthority:
 
 
 class GameServer:
-    def __init__(self, world):
+    def __init__(self, world, tick_rate=TICK_RATE):
         self.world = world
         self.resources = ResourceAuthority(world)
         self.players = {}
@@ -97,13 +99,102 @@ class GameServer:
         self.spawn_cursor = 0
         self.spawn_pool = SpawnPool(world)
         self.animal_system = AnimalSystem(world)
+        self.quest_system = QuestSystem(world)
+        self.enemy_ai = EnemyAISystem()
+        self.naval_system = NavalEncounterSystem(
+            world, world.seed, lambda x, y: can_stand(world, x, y, True))
         self.world_loot = {}
         self.next_world_loot_id = 1
         self.pickup_events = {}
+        self._loot_rng = random.Random(world.seed + 44017)
+        self._player_swing_hits = {}
         self.last_animal_update = time.monotonic()
+        self._last_sim_time = time.monotonic()
+        self.tick_rate = max(1.0, float(tick_rate))
+        self._sim_stop = threading.Event()
+        self._sim_thread = None
         self.boss_encounters = {}
         self.boss_last_update = {}
         self.boss_completion_deadlines = {}
+        self._entity_attack_handlers = {
+            'animal': self._apply_animal_attack,
+            'monster': self._apply_monster_attack,
+            'ship': self._apply_ship_attack,
+        }
+
+    @property
+    def is_simulation_running(self):
+        thread = self._sim_thread
+        return thread is not None and thread.is_alive() and not self._sim_stop.is_set()
+
+    def start_simulation(self):
+        with self.lock:
+            if self._sim_thread is not None and self._sim_thread.is_alive():
+                return False
+            self._sim_stop.clear()
+            now = time.monotonic()
+            self._last_sim_time = now
+            self.last_animal_update = now
+            thread = threading.Thread(
+                target=self._simulation_loop,
+                name='edge-world-sim',
+                daemon=True,
+            )
+            self._sim_thread = thread
+        thread.start()
+        return True
+
+    def stop_simulation(self, timeout=2.0):
+        self._sim_stop.set()
+        thread = self._sim_thread
+        if thread is not None and thread is not threading.current_thread() and thread.is_alive():
+            thread.join(timeout=max(0.0, float(timeout)))
+        self._sim_thread = None
+
+    def _simulation_loop(self):
+        interval = 1.0 / self.tick_rate
+        last = time.monotonic()
+        while not self._sim_stop.is_set():
+            now = time.monotonic()
+            dt = min(0.1, max(0.0, now - last))
+            last = now
+            with self.lock:
+                self._step_simulation_locked(dt)
+            elapsed = time.monotonic() - now
+            wait_time = max(0.0, interval - elapsed)
+            self._sim_stop.wait(wait_time)
+
+    def step_simulation(self, dt=None):
+        """Advance authoritative world simulation by one tick (thread-safe)."""
+        with self.lock:
+            now = time.monotonic()
+            if dt is None:
+                dt = min(0.1, max(0.0, now - self._last_sim_time))
+            else:
+                dt = min(0.1, max(0.0, float(dt)))
+            self._last_sim_time = now
+            self._step_simulation_locked(dt)
+
+    def _step_simulation_locked(self, dt):
+        dt = min(0.1, max(0.0, float(dt)))
+        self._last_sim_time = time.monotonic()
+        self.update_animals(dt)
+        self.update_monsters(dt)
+        self.update_naval(dt)
+        for pid in list(self.boss_encounters):
+            self.update_treant_boss(pid)
+        now = time.monotonic()
+        if self.world_loot:
+            self.world_loot = {
+                uid: drop for uid, drop in self.world_loot.items()
+                if now - drop.get('created_at', now) < 90.0
+            }
+        now_t = time.time()
+        if self.trades:
+            self.trades = {
+                tid: t for tid, t in self.trades.items()
+                if now_t - t.get('time', 0) < 180
+            }
 
     def get_inflation(self):
         # Real elapsed time, shared by every client; slow growth is capped at 35%.
@@ -115,12 +206,92 @@ class GameServer:
         self.spawn_islands[player_id] = island_idx
         return island_idx, spawn
 
-    def update_animals(self):
+    def _active_overworld_players(self):
+        return [
+            SimpleNamespace(x=p['x'], y=p['y'])
+            for p in self.players.values()
+            if (p.get('spawn_confirmed') and not p.get('sailing')
+                and not p.get('boss_active') and p.get('health', 0) > 0)
+        ]
+
+    def update_animals(self, dt=None):
         now = time.monotonic()
-        dt = min(.1, max(0.0, now - self.last_animal_update))
+        if dt is None:
+            dt = min(.1, max(0.0, now - self.last_animal_update))
+        else:
+            dt = min(.1, max(0.0, float(dt)))
         self.last_animal_update = now
-        self.animal_system.update(dt, SimpleNamespace(x=-9999.0, y=-9999.0),
+        for animal in self.animal_system.animals:
+            animal.hit_flash = max(0.0, animal.hit_flash - dt)
+        self.animal_system.update(dt, self._active_overworld_players(),
                                   lambda x, y: can_stand(self.world, x, y, False))
+
+    def update_monsters(self, dt):
+        can_walk = lambda x, y: can_stand(self.world, x, y, False)
+        self.enemy_ai.step_physics(self.quest_system.monsters, dt, can_walk)
+        hits = self.enemy_ai.update_multiplayer(
+            dt, self.players, self.quest_system.monsters, self.world.owners, can_walk
+        )
+        now = time.monotonic()
+        for enemy, target_pid in hits:
+            player = self.players.get(target_pid)
+            if (player is None or not player.get('spawn_confirmed')
+                    or player.get('sailing') or player.get('boss_active')
+                    or player.get('health', 0) <= 0
+                    or now < player.get('invulnerable_until', 0.0)):
+                continue
+            damage = max(1, int(enemy.damage))
+            player['health'] = max(0, player.get('health', 8) - damage)
+            player['invulnerable_until'] = now + 0.62
+            player['last_damage_source'] = {
+                'type': 'monster', 'kind': enemy.kind, 'damage': damage,
+            }
+            player['combat_revision'] = player.get('combat_revision', 0) + 1
+            player['damage_revision'] = player.get('damage_revision', 0) + 1
+            dx, dy = player['x'] - enemy.x, player['y'] - enemy.y
+            dist = max(0.001, math.hypot(dx, dy))
+            nx, ny = player['x'] + dx / dist * 0.48, player['y'] + dy / dist * 0.48
+            if can_stand(self.world, nx, player['y'], False):
+                player['x'] = nx
+            if can_stand(self.world, player['x'], ny, False):
+                player['y'] = ny
+            if player['health'] <= 0:
+                self.respawn_combat_player(target_pid, player)
+
+    def update_naval(self, dt):
+        is_water = lambda x, y: can_stand(self.world, x, y, True)
+        events = self.naval_system.update_multiplayer(dt, self.players, is_water)
+        now = time.monotonic()
+        for pid, hit_count in events['cannon_hits'].items():
+            player = self.players.get(pid)
+            if (player is None or not player.get('spawn_confirmed')
+                    or not player.get('sailing') or player.get('boss_active')
+                    or player.get('health', 0) <= 0
+                    or now < player.get('invulnerable_until', 0.0)):
+                continue
+            damage = min(4, max(1, int(hit_count)) * 2)
+            player['health'] = max(0, player.get('health', 8) - damage)
+            player['invulnerable_until'] = now + 0.75
+            player['last_damage_source'] = {'type': 'cannonball', 'damage': damage}
+            player['combat_revision'] = player.get('combat_revision', 0) + 1
+            player['damage_revision'] = player.get('damage_revision', 0) + 1
+            if player['health'] <= 0:
+                self.respawn_combat_player(pid, player)
+        for pid in events['ram_hits']:
+            player = self.players.get(pid)
+            if (player is None or not player.get('spawn_confirmed')
+                    or not player.get('sailing') or player.get('boss_active')
+                    or player.get('health', 0) <= 0
+                    or now < player.get('invulnerable_until', 0.0)):
+                continue
+            damage = 1
+            player['health'] = max(0, player.get('health', 8) - damage)
+            player['invulnerable_until'] = now + 0.70
+            player['last_damage_source'] = {'type': 'pirate_ram', 'damage': damage}
+            player['combat_revision'] = player.get('combat_revision', 0) + 1
+            player['damage_revision'] = player.get('damage_revision', 0) + 1
+            if player['health'] <= 0:
+                self.respawn_combat_player(pid, player)
 
     def animal_snapshot(self):
         return [dict(id=a.id, island_index=a.island_index, kind=a.kind,
@@ -129,23 +300,151 @@ class GameServer:
                      walk_phase=round(a.walk_phase, 2))
                 for a in self.animal_system.animals]
 
+    def monster_snapshot(self):
+        return [dict(id=m.id, island_index=m.island_index, kind=m.kind,
+                     x=round(m.x, 3), y=round(m.y, 3), health=m.health,
+                     max_health=m.max_health, alive=m.alive, state=m.state,
+                     attack_timer=round(m.attack_timer, 3),
+                     attack_windup=round(m.attack_windup, 3),
+                     facing=m.facing, walk_phase=round(m.walk_phase, 2))
+                for m in self.quest_system.monsters]
+
+    def island_threats_snapshot(self):
+        threats = {}
+        for quest in self.quest_system.quests.values():
+            idx = quest.island_index
+            island_monsters = [m for m in self.quest_system.monsters if m.island_index == idx]
+            alive = sum(1 for m in island_monsters if m.alive)
+            total = len(island_monsters) if island_monsters else quest.required
+            cleared = alive == 0
+            defeated = quest.required if cleared else min(quest.required, max(0, total - alive))
+            threats[str(idx)] = {
+                'defeated': defeated,
+                'required': quest.required,
+                'cleared': cleared,
+            }
+        return threats
+
+    def is_island_threat_cleared(self, island_index):
+        quest = next((q for q in self.quest_system.quests.values()
+                      if q.island_index == island_index), None)
+        if quest is None:
+            return True
+        return not any(m.alive and m.island_index == island_index
+                       for m in self.quest_system.monsters)
+
+    def naval_snapshot(self):
+        return {
+            'ships': [
+                dict(id=s.id, kind=s.kind, x=round(s.x, 3), y=round(s.y, 3),
+                     angle=round(s.angle, 3), health=s.health, max_health=s.max_health,
+                     alive=s.alive, aggro_timer=round(s.aggro_timer, 2))
+                for s in self.naval_system.ships
+            ],
+            'cannonballs': [
+                dict(x=round(b['x'], 3), y=round(b['y'], 3),
+                     vx=round(b['vx'], 2), vy=round(b['vy'], 2),
+                     life=round(b['life'], 2), owner=b.get('owner'))
+                for b in self.naval_system.cannonballs
+            ],
+        }
+
     def loot_snapshot(self):
-        return [dict(drop) for drop in self.world_loot.values()]
+        return [
+            dict(id=drop['id'], x=drop['x'], y=drop['y'],
+                 item=drop['item'], count=drop['count'])
+            for drop in self.world_loot.values()
+        ]
+
+    def _spawn_world_loot(self, prefix, x, y, item, count):
+        drop_id = f"{prefix}:{self.next_world_loot_id}"
+        self.next_world_loot_id += 1
+        self.world_loot[drop_id] = dict(
+            id=drop_id, x=round(x, 3), y=round(y, 3),
+            item=item, count=int(count), created_at=time.monotonic(),
+        )
+        return drop_id
+
+    def _spawn_monster_loot(self, monster):
+        tables = {
+            'wolf': (('Çiğ Et', 1, .55), ('Tahil', 1, .18)),
+            'boar': (('Çiğ Et', 2, .72), ('Tas', 1, .12)),
+            'pirate': (('Balik', 2, .50), ('Odun', 2, .42), ('Tas', 1, .24)),
+            'bandit': (('Odun', 2, .52), ('Tahil', 2, .35), ('Tas', 1, .22)),
+            'thief': (('Tahil', 2, .48), ('Balik', 1, .30), ('Tas', 1, .18)),
+        }
+        made = 0
+        for item, count, chance in tables.get(monster.kind, (('Odun', 1, .4),)):
+            if self._loot_rng.random() < chance and made < 2:
+                self._spawn_world_loot('monster-loot', monster.x + made * .18, monster.y, item, count)
+                made += 1
+        if made == 0 and self._loot_rng.random() < .35:
+            self._spawn_world_loot('monster-loot', monster.x, monster.y, 'Odun', 1)
+
+    def _consume_entity_attack_cooldown(self, player_id, player, cooldown, attack_id, target_id):
+        now = time.monotonic()
+        if attack_id is not None:
+            attack_id = str(attack_id)[:80]
+            if attack_id == player.get('last_entity_attack_id'):
+                hits = self._player_swing_hits.setdefault(player_id, set())
+                if target_id in hits or len(hits) >= 6:
+                    return False
+                hits.add(target_id)
+                return True
+        if now - player.get('last_entity_attack_at', -100.0) < cooldown:
+            return False
+        player['last_entity_attack_at'] = now
+        player['last_entity_attack_id'] = attack_id
+        self._player_swing_hits[player_id] = {target_id} if attack_id is not None else set()
+        return True
+
+    def _resolve_entity_target_type(self, target_id, explicit_type):
+        if explicit_type in self._entity_attack_handlers:
+            return explicit_type
+        if any(a.id == target_id for a in self.animal_system.animals):
+            return 'animal'
+        if any(m.id == target_id for m in self.quest_system.monsters):
+            return 'monster'
+        if any(s.id == target_id for s in self.naval_system.ships):
+            return 'ship'
+        return None
 
     def apply_entity_attack(self, player_id, request):
+        """Extensible entity combat entrypoint supporting animals, monsters, and ships."""
         player = self.players.get(player_id)
-        target_id, kind = str(request.get('target_id')), request.get('kind')
-        rules = {'normal': (1.85, 1, .18), 'crouch': (2.15, 2, .34),
-                 'dash': (3.25, 3, .42), 'bow': (8.5, 2, .32)}
-        target = next((a for a in self.animal_system.animals if a.id == target_id), None)
-        if (player is None or player.get('boss_active') or target is None or not target.alive or kind not in rules
-                or player.get('sailing') or not player.get('spawn_confirmed')):
+        if (player is None or player.get('boss_active')
+                or not player.get('spawn_confirmed') or player.get('health', 0) <= 0):
             return False
-        reach, damage, cooldown = rules[kind]
+        target_id = str(request.get('target_id', ''))
+        kind = request.get('kind')
+        if kind not in ('normal', 'crouch', 'dash', 'bow'):
+            return False
+        target_type = self._resolve_entity_target_type(target_id, request.get('target_type'))
+        handler = self._entity_attack_handlers.get(target_type)
+        if handler is None:
+            return False
         try:
             weapon_level = max(1, min(4, int(request.get('weapon_level', 1))))
         except (TypeError, ValueError):
             weapon_level = 1
+        try:
+            combo_step = max(1, min(3, int(request.get('combo_step', 1))))
+        except (TypeError, ValueError):
+            combo_step = 1
+        try:
+            power = max(0.1, min(1.0, float(request.get('power', 1.0))))
+        except (TypeError, ValueError):
+            power = 1.0
+        attack_id = request.get('attack_id')
+        return handler(player_id, player, target_id, kind, weapon_level, combo_step, power, attack_id, request)
+
+    def _apply_animal_attack(self, player_id, player, target_id, kind, weapon_level, combo_step, power, attack_id, request):
+        rules = {'normal': (1.85, 1, .18), 'crouch': (2.15, 2, .34),
+                 'dash': (3.25, 3, .42), 'bow': (18.0, 2, .32)}
+        target = next((a for a in self.animal_system.animals if a.id == target_id), None)
+        if target is None or not target.alive or player.get('sailing'):
+            return False
+        reach, damage, cooldown = rules[kind]
         damage += weapon_level - 1
         if kind == 'bow':
             reach *= 1.0 + .15 * (weapon_level - 1)
@@ -162,10 +461,8 @@ class GameServer:
                       'right': (1, 0)}.get(player.get('facing'), (0, 1))
             if distance > .001 and (dx / distance) * fx + (dy / distance) * fy < -.12:
                 return False
-        now = time.monotonic()
-        if now - player.get('last_entity_attack_at', -100.0) < cooldown:
+        if not self._consume_entity_attack_cooldown(player_id, player, cooldown, attack_id, target_id):
             return False
-        player['last_entity_attack_at'] = now
         target.health = max(0, target.health - damage)
         player['combat_xp'] = player.get('combat_xp', 0) + 1
         player['combat_revision'] = player.get('combat_revision', 0) + 1
@@ -186,10 +483,86 @@ class GameServer:
             extra_range = 3 if target.kind == 'cow' else 2
             extra = int(stable_random(int(target.x * 100), int(target.y * 100), self.world.seed + 919)
                         * extra_range)
-            drop_id = f"animal-loot:{self.next_world_loot_id}"
-            self.next_world_loot_id += 1
-            self.world_loot[drop_id] = dict(id=drop_id, x=round(target.x, 3), y=round(target.y, 3),
-                                            item='Çiğ Et', count=base + extra)
+            self._spawn_world_loot('animal-loot', target.x, target.y, 'Çiğ Et', base + extra)
+        return True
+
+    def _apply_monster_attack(self, player_id, player, target_id, kind, weapon_level, combo_step, power, attack_id, request):
+        target = next((m for m in self.quest_system.monsters if m.id == target_id), None)
+        if target is None or not target.alive or player.get('sailing'):
+            return False
+        if kind == 'normal':
+            base_damage = (1, 1, 3)[combo_step - 1]
+            reach, cooldown = 1.95, .16
+        elif kind == 'crouch':
+            base_damage, reach, cooldown = 2, 2.20, .32
+        elif kind == 'dash':
+            base_damage, reach, cooldown = 3, 3.30, .40
+        else:  # bow
+            base_damage, reach, cooldown = 2, 20.0, .32
+
+        damage = base_damage + (weapon_level - 1)
+        if kind == 'dash':
+            damage = max(1, round(damage * power))
+        if kind == 'bow':
+            reach *= 1.0 + .15 * (weapon_level - 1)
+            cooldown /= 1.0 + .12 * (weapon_level - 1)
+        else:
+            reach *= 1.0 + .08 * (weapon_level - 1)
+            cooldown /= 1.0 + .08 * (weapon_level - 1)
+
+        dx, dy = target.x - player['x'], target.y - player['y']
+        distance = math.hypot(dx, dy)
+        if distance > reach:
+            return False
+        if kind != 'bow':
+            fx, fy = {'up': (0, -1), 'down': (0, 1), 'left': (-1, 0),
+                      'right': (1, 0)}.get(player.get('facing'), (0, 1))
+            if distance > .001 and (dx / distance) * fx + (dy / distance) * fy < -.25:
+                return False
+        if not self._consume_entity_attack_cooldown(player_id, player, cooldown, attack_id, target_id):
+            return False
+
+        target.health = max(0, target.health - damage)
+        target.hit_flash = 0.16
+        player['combat_xp'] = player.get('combat_xp', 0) + max(1, damage)
+        player['combat_revision'] = player.get('combat_revision', 0) + 1
+        if kind != 'bow' and distance > .001:
+            kb = 6.5 if (kind == 'dash' or combo_step == 3) else 4.5
+            target.vx = dx / distance * kb
+            target.vy = dy / distance * kb
+        if target.health <= 0:
+            target.alive = False
+            if not target.death_handled:
+                target.death_handled = True
+                self.quest_system.monster_defeated(target)
+                self._spawn_monster_loot(target)
+        return True
+
+    def _apply_ship_attack(self, player_id, player, target_id, kind, weapon_level, combo_step, power, attack_id, request):
+        target = next((s for s in self.naval_system.ships if s.id == target_id), None)
+        if (target is None or not target.alive or target.kind != 'pirate'
+                or kind != 'bow' or not player.get('sailing')):
+            return False
+        reach = 20.0 * (1.0 + .15 * (weapon_level - 1))
+        cooldown = .32 / (1.0 + .12 * (weapon_level - 1))
+        damage = 2 + (weapon_level - 1)
+        if math.hypot(target.x - player['x'], target.y - player['y']) > reach:
+            return False
+        if not self._consume_entity_attack_cooldown(player_id, player, cooldown, attack_id, target_id):
+            return False
+        target.health = max(0, target.health - damage)
+        target.hit_flash = 0.16
+        player['combat_xp'] = player.get('combat_xp', 0) + max(1, damage)
+        player['combat_revision'] = player.get('combat_revision', 0) + 1
+        if target.health <= 0:
+            target.alive = False
+            reward_item = self._loot_rng.choice(('Odun', 'Tas', 'Balik'))
+            self.pickup_events.setdefault(player_id, []).append({
+                'id': f'ship-reward:{target.id}',
+                'item': reward_item,
+                'count': 3,
+                'reason': 'pirate_sunk',
+            })
         return True
 
     def apply_pickup(self, player_id, request):
@@ -205,7 +578,7 @@ class GameServer:
         })
         return True
 
-    def apply_village_rescue(self, player_id, island_index):
+    def apply_village_rescue(self, player_id, island_index, require_cleared=False):
         """Validate the existing capture event and derive non-duplicating key state."""
         player = self.players.get(player_id)
         if (player is None or player.get('boss_active') or not isinstance(island_index, int)
@@ -215,8 +588,14 @@ class GameServer:
         tx, ty = int(player['x']), int(player['y'])
         if island_index in self.island_owners:
             return self.island_owners[island_index] == player_id
+        if require_cleared and not self.is_island_threat_cleared(island_index):
+            return False
         self.island_owners[island_index] = player_id
         self.capture_count += 1
+        quest = next((q for q in self.quest_system.quests.values()
+                      if q.island_index == island_index), None)
+        if quest is not None:
+            quest.state = 'completed'
         rescued = player.setdefault('rescued_villages', [])
         key_eligible = (player.get('spawn_confirmed') and not player.get('sailing')
                         and island.village is not None
@@ -462,6 +841,7 @@ class GameServer:
         attacker['last_attack_at'] = now
         target['health'] = max(0, target.get('health', 8) - damage)
         target['last_hit_by'] = attacker_id
+        target['last_damage_source'] = {'type': 'player', 'id': attacker_id, 'damage': damage}
         target['combat_revision'] = target.get('combat_revision', 0) + 1
         target['damage_revision'] = target.get('damage_revision', 0) + 1
         attacker['combat_xp'] = attacker.get('combat_xp', 0) + (2 if kind == 'bow' else max(1, damage))
@@ -492,10 +872,12 @@ class GameServer:
                                            combat_revision=0, kills=0, deaths=0,
                                            combat_xp=0,
                                            damage_revision=0,
-                                           last_hit_by=None, last_attack_at=-100.0,
+                                           last_hit_by=None, last_damage_source=None,
+                                           last_attack_at=-100.0,
                                            invulnerable_until=0.0, attack_kind=None,
                                            attack_timer=0.0, combo_step=0,
                                            last_entity_attack_at=-100.0,
+                                           last_entity_attack_id=None,
                                            rescued_villages=[], ancient_keys=0,
                                            portal_unlocked=False, boss_defeated=False,
                                            boss_active=False,
@@ -512,15 +894,19 @@ class GameServer:
                 conn.settimeout(0.25)
             with self.lock:
                 hello = dict(id=player_id, seed=self.world.seed, world_version=WORLD_VERSION, resources=True,
-                             pvp=True, animal_authority=True, treant_progress=True,
-                             treant_boss_authority=True,
+                             pvp=True, animal_authority=True, enemy_authority=True, naval_authority=True,
+                             treant_progress=True, treant_boss_authority=True,
                              islands={str(k): v for k, v in self.island_owners.items()}, winner=self.winner,
                              inflation=self.get_inflation(), capture_count=self.capture_count,
                              spawn=list(spawn), spawn_island=spawn_island,
                              health=8, max_health=8, combat_revision=0, combat_xp=0,
-                            kills=0, deaths=0,
+                             kills=0, deaths=0,
                              treant=self.treant_state(player_id),
-                             animals=self.animal_snapshot(), world_loot=self.loot_snapshot())
+                             animals=self.animal_snapshot(),
+                             monsters=self.monster_snapshot(),
+                             naval=self.naval_snapshot(),
+                             island_threats=self.island_threats_snapshot(),
+                             world_loot=self.loot_snapshot())
             conn.sendall((json.dumps(hello) + '\n').encode())
             buffer = b''
             while stop_event is None or not stop_event.is_set():
@@ -542,10 +928,14 @@ class GameServer:
                     if modern and update.get('world_version') != WORLD_VERSION:
                         return
                     with self.lock:
-                        self.update_animals()
+                        if not self.is_simulation_running:
+                            now = time.monotonic()
+                            dt = min(0.1, max(0.0, now - self._last_sim_time))
+                            self._step_simulation_locked(dt)
                         player = self.players[player_id]
                         was_spawn_confirmed = player.get('spawn_confirmed', False)
                         if update.get('respawn') and player.get('spawn_confirmed'):
+                            player['last_damage_source'] = None
                             self.respawn_combat_player(player_id, player)
                         sent_x, sent_y = update.get('x'), update.get('y')
                         spawn_confirmed = (bool(update.get('spawn_confirmed'))
@@ -587,6 +977,9 @@ class GameServer:
                                                   if isinstance(attack_timer, (int, float)) else 0.0)
                         combo_step = update.get('combo_step', 0)
                         player['combo_step'] = max(0, min(3, combo_step)) if isinstance(combo_step, int) else 0
+                        ran_entity_attack = False
+                        ran_treant_action = False
+                        client_enemy_authority = bool(update.get('enemy_authority', False))
                         if modern:
                             for request in update.get('harvests', []):
                                 seq = request.get('seq', 0)
@@ -597,7 +990,9 @@ class GameServer:
                                 seq = request.get('seq', 0)
                                 island_idx = request.get('island_index')
                                 if isinstance(seq, int) and seq > last_sequence and isinstance(island_idx, int):
-                                    self.apply_village_rescue(player_id, island_idx)
+                                    self.apply_village_rescue(
+                                        player_id, island_idx, require_cleared=client_enemy_authority
+                                    )
                                     last_sequence = seq
                             for request in update.get('treant_actions', []):
                                 if not isinstance(request, dict):
@@ -613,6 +1008,7 @@ class GameServer:
                                         self.apply_treant_boss_attack(player_id, request)
                                     elif action == 'retreat_boss':
                                         self.retreat_treant_boss(player_id)
+                                    ran_treant_action = True
                                     last_progress_sequence = seq
                             for request in update.get('pvp_attacks', []):
                                 if not isinstance(request, dict):
@@ -629,7 +1025,8 @@ class GameServer:
                                 if not isinstance(seq, int) or seq <= last_entity_sequence:
                                     continue
                                 if action == 'attack':
-                                    self.apply_entity_attack(player_id, request)
+                                    if self.apply_entity_attack(player_id, request):
+                                        ran_entity_attack = True
                                 else:
                                     self.apply_pickup(player_id, request)
                                 last_entity_sequence = seq
@@ -659,11 +1056,8 @@ class GameServer:
                                     if trade and trade.get('status') == 'pending':
                                         trade['status'] = 'cancelled'
 
-                        self.update_treant_boss(player_id)
-
-                        # Prune old trades
-                        now_t = time.time()
-                        self.trades = {tid: t for tid, t in self.trades.items() if now_t - t.get('time', 0) < 180}
+                        if ran_treant_action:
+                            self.update_treant_boss(player_id)
 
                         others = {pid: dict(p) for pid, p in self.players.items() if pid != player_id}
                         response = (dict(players=others, resources=self.resources.snapshot(), ack=last_sequence,
@@ -684,10 +1078,14 @@ class GameServer:
                                          authoritative_position=[player.get('x', 0), player.get('y', 0)],
                                          kills=player.get('kills', 0), deaths=player.get('deaths', 0),
                                          last_hit_by=player.get('last_hit_by'),
+                                         last_damage_source=player.get('last_damage_source'),
+                                         monsters=self.monster_snapshot(),
+                                         naval=self.naval_snapshot(),
+                                         island_threats=self.island_threats_snapshot(),
                                          treant=self.treant_state(player_id),
                                          trades=[t for t in self.trades.values() if t.get('to_pid') == player_id or t.get('from_pid') == player_id or t.get('to_pid') is None])
                                     if modern else others)
-                        if modern and time.monotonic() - last_animal_snapshot_at >= .20:
+                        if modern and (ran_entity_attack or time.monotonic() - last_animal_snapshot_at >= .10):
                             response['animals'] = self.animal_snapshot()
                             last_animal_snapshot_at = time.monotonic()
                     conn.sendall((json.dumps(response) + '\n').encode())
@@ -697,6 +1095,8 @@ class GameServer:
             with self.lock:
                 self.players.pop(player_id, None)
                 self.spawn_islands.pop(player_id, None)
+                self._player_swing_hits.pop(player_id, None)
+                self.pickup_events.pop(player_id, None)
                 self.boss_encounters.pop(player_id, None)
                 self.boss_last_update.pop(player_id, None)
                 self.boss_completion_deadlines.pop(player_id, None)
@@ -890,6 +1290,7 @@ class ServerRunner:
             self._ready_event.set()
             return
 
+        game = None
         try:
             if self._stop_event.is_set():
                 return
@@ -913,6 +1314,7 @@ class ServerRunner:
                     return
                 self._game = game
                 self._progress = 1.0
+                game.start_simulation()
                 self._state = STATE_RUNNING
             self._log(f'[SERVER] Ready on {self.host}:{self.port}')
             self._ready_event.set()
@@ -953,6 +1355,8 @@ class ServerRunner:
                     self._state = STATE_ERROR
                 self._ready_event.set()
         finally:
+            if game is not None:
+                game.stop_simulation(timeout=1.5)
             self._close_all_sockets()
             with self._lock:
                 self._game = None
@@ -963,8 +1367,11 @@ class ServerRunner:
     def stop(self, timeout=2.0):
         with self._lock:
             self._stop_event.set()
+            game = self._game
             thread = self._thread
             client_threads = list(self._client_threads)
+        if game is not None:
+            game.stop_simulation(timeout=min(1.0, max(0.0, float(timeout))))
         self._close_all_sockets()
         current = threading.current_thread()
         deadline = time.monotonic() + max(0.0, float(timeout))
