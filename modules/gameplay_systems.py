@@ -60,6 +60,7 @@ class Monster:
     attack_range: float = 1.05
     attack_windup: float = 0.48
     attack_cooldown: float = 0.0
+    stun_timer: float = 0.0
     state: str = "idle"
     home_x: float = None
     home_y: float = None
@@ -522,7 +523,7 @@ class CombatSystem:
         return (cx - attack["width"] / 2, cy - attack["reach"] / 2,
                 attack["width"], attack["reach"])
 
-    def update(self, dt, position, facing, monsters, on_defeat, can_move=None):
+    def update(self, dt, position, facing, monsters, on_defeat, can_move=None, damage_multiplier=1.0):
         dt = max(0.0, dt)
         self.hit_stop = max(0.0, self.hit_stop - dt)
         self.impact_pulse = max(0.0, self.impact_pulse - dt)
@@ -556,18 +557,19 @@ class CombatSystem:
         if attack["active"][0] <= self.timer <= attack["active"][1]:
             x, y, w, h = self.hitbox(position, facing)
             dx, dy = FACING_VECTORS.get(facing, (0.0, 1.0))
+            hit_damage = max(1, round(attack["damage"] * max(0.1, float(damage_multiplier))))
             for monster in monsters:
                 if (monster.alive and monster.id not in self.hit_targets
                         and x <= monster.x <= x + w and y <= monster.y <= y + h):
                     self.hit_targets.add(monster.id)
-                    monster.health -= attack["damage"]
+                    monster.health -= hit_damage
                     monster.hit_flash = 0.16
                     knockback = 6.5 if self.combo_step == 3 else 4.5
                     monster.vx, monster.vy = dx * knockback, dy * knockback
                     self.hit_stop = 0.055 if self.combo_step == 3 else 0.038
                     self.impact_pulse = .16
                     defeated = monster.health <= 0
-                    hits.append((monster, attack["damage"], defeated))
+                    hits.append((monster, hit_damage, defeated))
                     if defeated:
                         monster.alive = False
                         if not getattr(monster, "death_handled", False):
@@ -636,6 +638,11 @@ class EnemyAISystem:
         for enemy in active:
             enemy.attack_cooldown = max(0.0, enemy.attack_cooldown - dt)
             enemy.decision_timer -= dt
+            if getattr(enemy, "stun_timer", 0.0) > 0.0:
+                enemy.stun_timer = max(0.0, enemy.stun_timer - dt)
+                enemy.attack_timer = 0.0
+                enemy.state = "stunned" if enemy.stun_timer > 0.0 else "idle"
+                continue
             if not targets:
                 enemy.attack_timer = max(0.0, enemy.attack_timer - dt * 1.8)
                 home_dx, home_dy = enemy.home_x - enemy.x, enemy.home_y - enemy.y

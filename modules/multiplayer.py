@@ -56,6 +56,7 @@ class NetworkClient:
         self.animal_authority = False
         self.enemy_authority = False
         self.naval_authority = False
+        self.defensive_combat = False
         self.animals = {}
         self.monsters = {}
         self.naval_ships = {}
@@ -63,9 +64,14 @@ class NetworkClient:
         self.island_threats = {}
         self.world_loot = {}
         self.pickup_events = []
+        self.combat_events = []
+        self.riposte_remaining = 0.0
+        self.parry_active_server = False
         self.pending_entity_attacks = {}
         self.pending_pickups = {}
         self.next_entity_sequence = 1
+        self.pending_combat_actions = {}
+        self.next_combat_action_sequence = 1
         self.treant_progress_supported = False
         self.treant_boss_authority = False
         self.shared_treant_boss = False
@@ -105,9 +111,11 @@ class NetworkClient:
                 self.pending_pvp_attacks.clear()
                 self.pending_entity_attacks.clear()
                 self.pending_pickups.clear()
+                self.pending_combat_actions.clear()
                 self.next_sequence = 1
                 self.next_combat_sequence = 1
                 self.next_entity_sequence = 1
+                self.next_combat_action_sequence = 1
                 self.pending_treant_actions.clear()
                 self.next_progress_sequence = 1
                 self.resource_states = {}
@@ -138,6 +146,7 @@ class NetworkClient:
                 self.animal_authority = bool(hello.get('animal_authority', False))
                 self.enemy_authority = bool(hello.get('enemy_authority', False))
                 self.naval_authority = bool(hello.get('naval_authority', self.enemy_authority))
+                self.defensive_combat = bool(hello.get('defensive_combat', False))
                 self.animals = {a['id']: a for a in hello.get('animals', []) if isinstance(a, dict) and 'id' in a}
                 self.monsters = {m['id']: m for m in hello.get('monsters', []) if isinstance(m, dict) and 'id' in m}
                 naval_data = hello.get('naval', {}) or {}
@@ -149,6 +158,9 @@ class NetworkClient:
                 }
                 self.world_loot = {d['id']: d for d in hello.get('world_loot', []) if isinstance(d, dict) and 'id' in d}
                 self.pickup_events = []
+                self.combat_events = []
+                self.riposte_remaining = 0.0
+                self.parry_active_server = False
                 self.treant_progress_supported = bool(hello.get('treant_progress', False))
                 self.treant_boss_authority = bool(hello.get('treant_boss_authority', False))
                 self.shared_treant_boss = bool(hello.get('shared_treant_boss', False))
@@ -292,6 +304,27 @@ class NetworkClient:
             self.pending_entity_attacks[sequence] = request
         return True
 
+    def send_combat_action(self, action, **data):
+        if not self.defensive_combat or action not in ('dodge', 'parry', 'unlock_dash'):
+            return False
+        with self.lock:
+            sequence = self.next_combat_action_sequence
+            self.next_combat_action_sequence += 1
+            request = {'seq': sequence, 'action': action}
+            request.update(data)
+            self.pending_combat_actions[sequence] = request
+        return True
+
+    def unlock_dash(self):
+        return self.send_combat_action('unlock_dash')
+
+    def trigger_dodge(self, power=1.0):
+        clamped = round(max(0.25, min(1.0, float(power))), 3)
+        return self.send_combat_action('dodge', power=clamped)
+
+    def trigger_parry(self):
+        return self.send_combat_action('parry')
+
     def pickup(self, drop_id):
         if not (self.animal_authority or self.enemy_authority):
             return False
@@ -322,7 +355,7 @@ class NetworkClient:
                         enemy_authority=self.enemy_authority,
                         harvests=[], captures=[], pvp_attacks=[],
                         entity_attacks=[], pickups=[], treant_actions=[],
-                        trade_actions=[],
+                        combat_actions=[], trade_actions=[],
                     )
                 self.outgoing += (json.dumps(payload) + '\n').encode('utf-8')
                 self._flush_outgoing_locked()
@@ -384,6 +417,8 @@ class NetworkClient:
                                         if active else []),
                                treant_actions=(list(self.pending_treant_actions.values())
                                                 if active else []),
+                               combat_actions=(list(self.pending_combat_actions.values())
+                                               if self.in_game else []),
                                trade_actions=actions)
             # Finish a partial packet before scheduling the next position snapshot.
             if not self.outgoing:
@@ -398,7 +433,8 @@ class NetworkClient:
                 return
             urgent_reply = (not self.outgoing and
                             bool(self.pending_pvp_attacks or self.pending_entity_attacks
-                                 or self.pending_pickups or self.pending_treant_actions))
+                                 or self.pending_pickups or self.pending_treant_actions
+                                 or self.pending_combat_actions))
             if urgent_reply and hasattr(self.client, 'settimeout'):
                 self.client.settimeout(.012)
             try:
@@ -436,6 +472,17 @@ class NetworkClient:
                                 seq: action for seq, action in self.pending_treant_actions.items()
                                 if seq > progress_ack
                             }
+                            combat_action_ack = response.get('combat_action_ack', 0)
+                            self.pending_combat_actions = {
+                                seq: action for seq, action in self.pending_combat_actions.items()
+                                if seq > combat_action_ack
+                            }
+                            if 'combat_events' in response and isinstance(response.get('combat_events'), list):
+                                self.combat_events.extend(response['combat_events'])
+                            if 'riposte_remaining' in response:
+                                self.riposte_remaining = max(0.0, float(response.get('riposte_remaining', 0.0)))
+                            if 'parry_active' in response:
+                                self.parry_active_server = bool(response.get('parry_active', False))
                             if 'treant' in response:
                                 self.treant_progress = dict(response.get('treant', {}))
                             if 'animals' in response:
@@ -526,10 +573,12 @@ class NetworkClient:
             self.pending_entity_attacks.clear()
             self.pending_pickups.clear()
             self.pending_treant_actions.clear()
+            self.pending_combat_actions.clear()
             self.pvp_supported = False
             self.animal_authority = False
             self.enemy_authority = False
             self.naval_authority = False
+            self.defensive_combat = False
             self.animals = {}
             self.monsters = {}
             self.naval_ships = {}
@@ -537,6 +586,9 @@ class NetworkClient:
             self.island_threats = {}
             self.world_loot = {}
             self.pickup_events = []
+            self.combat_events = []
+            self.riposte_remaining = 0.0
+            self.parry_active_server = False
             self.last_damage_source = None
             self.treant_progress_supported = False
             self.treant_boss_authority = False

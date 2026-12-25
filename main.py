@@ -116,8 +116,14 @@ PLAYER_SPEED = 4.5
 PLAYER_HALF_SIZE = 0.17
 DEBUG_STARTING_EQUIPMENT = True
 DASH_COOLDOWN = 3.0
-DASH_DURATION = .24
-DASH_SPEED = 15.5
+DASH_DURATION = 0.22
+DASH_SPEED = 17.5
+DODGE_MIN_CHARGE = 0.25
+DODGE_IFRAMES = 0.22
+PARRY_DURATION = 0.25
+PARRY_COOLDOWN = 0.85
+MONSTER_STUN_DURATION = 1.2
+RIPOSTE_DURATION = 2.5
 
 SEA_LEVEL = 0.0
 SAND_LEVEL = 0.09
@@ -242,7 +248,8 @@ from modules.terrain_render import TileAtlas, TerrainRenderer, prepare_terrain
 from modules.multiplayer import NetworkClient
 from modules.game_ui import (InteractionHint, PixelHUD, PixelInteractionPrompt, WorldMapUI,
                              panel as draw_pixel_panel, label as draw_pixel_label,
-                             pixel_bar, pixel_box, pixel_button, pixel_overlay, pixel_window)
+                             pixel_bar, pixel_box, pixel_button, pixel_overlay,
+                             pixel_text, pixel_window)
 from modules.autumn_leaves import AutumnLeaves
 from modules.character_animation import CharacterAnimator, load_character_sheet
 from modules.economy import INFLATION_PER_MINUTE, inflated_cost, inflation_multiplier
@@ -405,7 +412,7 @@ def draw_node(screen, node, camera_x, camera_y, atlas):
 
 def draw_player(screen, position, moving, facing, color_override=None, is_sailing=False, boat_angle=0.0,
                 atlas=None, character_sheet=None, animation=None, boat_hull=None, sail_angle=0.0,
-                sail_raised=True, hit_flash=0.0):
+                sail_raised=True, hit_flash=0.0, flash_color=None):
     scale = 1.6
 
     if is_sailing and boat_hull is not None:
@@ -480,7 +487,8 @@ def draw_player(screen, position, moving, facing, color_override=None, is_sailin
             screen.blit(character_sheet.shadow, (x - 15, y - 4))
             frame = character_sheet.frames[animation.facing][animation.frame].copy()
             mask = pygame.mask.from_surface(frame)
-            flash = mask.to_surface(setcolor=(255, 58, 48, 190), unsetcolor=(0, 0, 0, 0))
+            tint = flash_color if flash_color is not None else (255, 58, 48, 190)
+            flash = mask.to_surface(setcolor=tint, unsetcolor=(0, 0, 0, 0))
             frame.blit(flash, (0, 0))
             screen.blit(frame, (x - character_sheet.ANCHOR[0], y - character_sheet.ANCHOR[1]))
         return
@@ -538,7 +546,8 @@ def draw_player(screen, position, moving, facing, color_override=None, is_sailin
 
     if hit_flash > 0:
         mask = pygame.mask.from_surface(sprite)
-        sprite.blit(mask.to_surface(setcolor=(255, 58, 48, 190), unsetcolor=(0, 0, 0, 0)), (0, 0))
+        tint = flash_color if flash_color is not None else (255, 58, 48, 190)
+        sprite.blit(mask.to_surface(setcolor=tint, unsetcolor=(0, 0, 0, 0)), (0, 0))
     sprite = pygame.transform.scale(sprite, (int(16 * scale), int(20 * scale)))
     screen.blit(sprite, (round(position[0] - 8 * scale), round(position[1] - 17 * scale)))
 
@@ -608,12 +617,38 @@ def draw_monster(screen, monster, camera_x, camera_y):
     pygame.draw.rect(screen, (45, 25, 24), (x - 16, bar_y, 32, 4))
     pygame.draw.rect(screen, (210, 70, 55), (x - 16, bar_y,
                                            round(32 * monster.health / monster.max_health), 4))
-    if monster.state == "windup":
+    stun_timer = getattr(monster, "stun_timer", 0.0)
+    if monster.state == "stunned" or stun_timer > 0.0:
+        t = pygame.time.get_ticks() * 0.008
+        pygame.draw.ellipse(screen, (255, 210, 88), (x - 21, y - 8, 42, 13), 2)
+        for i in range(3):
+            angle = t + i * math.tau / 3
+            sx = round(x + math.cos(angle) * 16)
+            sy = round(bar_y - 11 + math.sin(angle) * 5)
+            pygame.draw.rect(screen, (35, 20, 14), (sx - 3, sy - 3, 7, 7))
+            pygame.draw.rect(screen, (255, 224, 88), (sx - 2, sy - 2, 5, 5))
+            pygame.draw.rect(screen, (255, 250, 210), (sx - 1, sy - 1, 3, 3))
+    elif monster.state == "windup" and monster.attack_timer > 0:
         charge = min(1.0, monster.attack_timer / max(.01, monster.attack_windup))
+        pulse = 0.5 + 0.5 * math.sin(pygame.time.get_ticks() * 0.032)
         radius = round(22 + charge * 8)
-        pygame.draw.circle(screen, (255, 65 + round(charge * 90), 45), (x, y - 14), radius, 3)
+        ring_col = (255, 224, 92) if charge > 0.72 else (255, 65 + round(charge * 90), 45)
+        pygame.draw.circle(screen, ring_col, (x, y - 14), radius, 3)
         pygame.draw.arc(screen, (255, 225, 105), (x - 19, y - 48, 38, 38),
                         -math.pi / 2, -math.pi / 2 + math.tau * charge, 4)
+        # Clear pulsing red/gold exclamation + glint telegraph above the enemy.
+        icon_y = bar_y - 20 - round(pulse * 3)
+        glint_len = round(9 + 7 * charge)
+        glint_col = (255, 245, 165) if charge > 0.72 else (255, 118, 52)
+        pygame.draw.line(screen, glint_col, (x - glint_len, icon_y), (x + glint_len, icon_y), 2)
+        pygame.draw.line(screen, glint_col, (x, icon_y - glint_len), (x, icon_y + glint_len), 2)
+        badge_col = (255, 232, 92) if (charge > 0.72 and int(pygame.time.get_ticks() / 65) % 2 == 0) else (255, 68, 48)
+        ex_dark = pixel_text("!", 2, (28, 12, 12))
+        ex_fg = pixel_text("!", 2, badge_col)
+        ex_rect = ex_fg.get_rect(center=(x, icon_y))
+        for ox, oy in ((-1, 0), (1, 0), (0, -1), (0, 1), (1, 1)):
+            screen.blit(ex_dark, ex_rect.move(ox, oy))
+        screen.blit(ex_fg, ex_rect)
     elif monster.state == "flank":
         pygame.draw.arc(screen, (245, 165, 65), (x - 22, y - 12, 44, 18), 0, math.pi, 2)
 
@@ -649,7 +684,7 @@ def draw_impact_particles(screen, particles, camera_x, camera_y):
         pygame.draw.rect(screen, particle["color"], (x - size // 2, y - size // 2, size, size))
 
 
-def draw_sword_attack(screen, position, facing, combat):
+def draw_sword_attack(screen, position, facing, combat, riposte_active=False):
     if not combat.attacking:
         return
     x, y = position
@@ -687,10 +722,23 @@ def draw_sword_attack(screen, position, facing, combat):
                 trail_angle = angle - direction * i * .075
                 points.append((round(center[0] + math.cos(trail_angle) * radius),
                                round(center[1] + math.sin(trail_angle) * radius)))
-            color = ((80, 205, 255, 55), (120, 225, 255, 100), (245, 245, 220, 165))[band]
+            if riposte_active:
+                color = ((255, 185, 40, 85), (255, 224, 92, 145), (255, 252, 220, 210))[band]
+            elif combo >= 3:
+                color = ((255, 165, 45, 70), (255, 210, 95, 125), (255, 250, 220, 185))[band]
+            else:
+                color = ((80, 205, 255, 55), (120, 225, 255, 100), (245, 245, 220, 165))[band]
             pygame.draw.lines(trail, color, False, points, 7 - band * 2)
-        if combo >= 3:
-            pygame.draw.circle(trail, (255, 198, 70, 90), center, 48, 4)
+        # Crisp stepped pixel slash highlights along the leading arc edge.
+        for step_i in range(10):
+            arc_a = angle - direction * step_i * .10
+            px_s = round(center[0] + math.cos(arc_a) * (length + 5))
+            py_s = round(center[1] + math.sin(arc_a) * (length + 5))
+            pix_col = (255, 245, 175, max(45, 220 - step_i * 20)) if (riposte_active or combo >= 3) else (225, 250, 255, max(40, 210 - step_i * 20))
+            sz = 4 if step_i < 4 else 2
+            pygame.draw.rect(trail, pix_col, (px_s - sz // 2, py_s - sz // 2, sz, sz))
+        if combo >= 3 or riposte_active:
+            pygame.draw.circle(trail, (255, 198, 70, 115 if riposte_active else 90), center, 48, 4)
         screen.blit(trail, (round(start[0] - center[0]), round(start[1] - center[1])),
                     special_flags=pygame.BLEND_RGBA_ADD)
 
@@ -701,11 +749,13 @@ def draw_sword_attack(screen, position, facing, combat):
                          round(start[1] + math.sin(ray_angle) * 18))
             ray_end = (round(start[0] + math.cos(ray_angle) * (length + 16)),
                        round(start[1] + math.sin(ray_angle) * (length + 16)))
-            pygame.draw.line(screen, (115, 205, 245), ray_start, ray_end, 2)
+            pygame.draw.line(screen, (255, 225, 105) if riposte_active else (115, 205, 245),
+                             ray_start, ray_end, 2)
 
-        palette = ((80, 225, 255), (185, 115, 255)) if combat.attack_kind == "crouch" else (
-            ((55, 215, 255), (245, 255, 255)) if combat.attack_kind == "dash" else
-            (((255, 190, 65), (255, 245, 185)) if combo >= 3 else ((95, 205, 255), (235, 255, 255))))
+        palette = (((255, 205, 55), (255, 252, 210)) if riposte_active else
+                   (((80, 225, 255), (185, 115, 255)) if combat.attack_kind == "crouch" else
+                    (((55, 215, 255), (245, 255, 255)) if combat.attack_kind == "dash" else
+                     (((255, 190, 65), (255, 245, 185)) if combo >= 3 else ((95, 205, 255), (235, 255, 255))))))
         # Six blade ghosts produce a readable 24-frame slash instead of a single rotating line.
         for ghost in range(1, 7):
             ghost_angle = angle - direction * ghost * (.055 + frame_index * .0015)
@@ -747,43 +797,97 @@ def draw_sword_attack(screen, position, facing, combat):
         screen.blit(badge, badge.get_rect(center=(round(x), round(y - 64))))
 
 
+def draw_dodge_afterimages(screen, afterimages, camera_x, camera_y):
+    """Crisp fading pixel silhouettes trailing behind a dodging player."""
+    for ghost in afterimages:
+        ratio = max(0.0, ghost["life"] / max(0.001, ghost["max_life"]))
+        surf = ghost["surface"].copy()
+        surf.set_alpha(max(0, min(215, round(190 * ratio))))
+        x = round(ghost["x"] * LOCAL_TILE_SIZE) - camera_x - ghost["anchor"][0]
+        y = round(ghost["y"] * LOCAL_TILE_SIZE) - camera_y - ghost["anchor"][1]
+        screen.blit(surf, (x, y))
+
+
+def draw_parry_shield(screen, position, facing, parry_timer, riposte_timer, game_time):
+    """Golden pixel shield arc while parrying, plus subtle gold aura while Riposte is primed."""
+    x, y = round(position[0]), round(position[1]) - 18
+    if riposte_timer > 0:
+        pulse = 0.5 + 0.5 * math.sin(game_time * 14.0)
+        aura = pygame.Surface((76, 76), pygame.SRCALPHA)
+        pygame.draw.circle(aura, (255, 210, 72, round(60 + 55 * pulse)), (38, 38), 26, 2)
+        for i in range(4):
+            a = game_time * 4.5 + i * math.tau / 4
+            sx = round(38 + math.cos(a) * 24)
+            sy = round(38 + math.sin(a) * 18)
+            pygame.draw.rect(aura, (255, 244, 165, 215), (sx - 2, sy - 2, 4, 4))
+        screen.blit(aura, (x - 38, y - 34))
+    if parry_timer <= 0:
+        return
+    ratio = max(0.0, min(1.0, parry_timer / PARRY_DURATION))
+    dx, dy = {"up": (0, -1), "down": (0, 1), "left": (-1, 0), "right": (1, 0)}.get(facing, (0, 1))
+    base_angle = math.atan2(dy, dx)
+    layer = pygame.Surface((110, 110), pygame.SRCALPHA)
+    cx, cy = 55, 55
+    alpha = round(140 + 115 * ratio)
+    # Full golden parry barrier + reinforced directional pixel arc.
+    pygame.draw.circle(layer, (255, 200, 62, round(70 * ratio)), (cx, cy), 28, 3)
+    for band, radius, width in ((0, 31, 6), (1, 27, 4), (2, 24, 2)):
+        pts = []
+        for idx in range(13):
+            a = base_angle - 1.15 + idx / 12 * 2.30
+            pts.append((round(cx + math.cos(a) * radius), round(cy + math.sin(a) * radius)))
+        col = ((215, 130, 30, alpha), (255, 214, 72, alpha), (255, 252, 215, alpha))[band]
+        pygame.draw.lines(layer, col, False, pts, width)
+    # Pixel shield diamond sparkles at arc tips and center.
+    for offset in (-1.05, 0.0, 1.05):
+        a = base_angle + offset
+        px = round(cx + math.cos(a) * 30)
+        py = round(cy + math.sin(a) * 30)
+        pygame.draw.rect(layer, (255, 248, 195, alpha), (px - 2, py - 2, 5, 5))
+    screen.blit(layer, (x - 55, y - 55))
+
+
 def draw_dash_effects(screen, effects, camera_x, camera_y):
-    """Layered crescent waves and afterimages inspired by arcade slash VFX."""
+    """Crisp, compact layered wind crescents and streaks paired with pixel afterimages."""
     for effect in effects:
-        life_ratio = max(0.0, effect["life"] / effect["max_life"])
+        life_ratio = max(0.0, effect["life"] / max(0.001, effect["max_life"]))
         progress = 1.0 - life_ratio
+        scale = float(effect.get("scale", 1.0))
         x = round(effect["x"] * LOCAL_TILE_SIZE) - camera_x
         y = round(effect["y"] * LOCAL_TILE_SIZE) - camera_y - 15
         angle = effect["angle"]
-        layer = pygame.Surface((190, 190), pygame.SRCALPHA)
-        center = (95, 95)
-        alpha = round(210 * life_ratio)
+        size = 122
+        half = size // 2
+        layer = pygame.Surface((size, size), pygame.SRCALPHA)
+        center = (half, half)
+        alpha = round(170 * life_ratio)
 
-        # Expanding nested crescents wrap around the character and surge forward.
-        for band in range(4):
-            radius = 25 + band * 12 + progress * (28 + band * 5)
-            forward = 9 + band * 5 + progress * 20
+        # Compact nested crescents (~62% of original size) wrap cleanly around the player.
+        for band in range(3):
+            radius = (15 + band * 7 + progress * (17 + band * 3)) * scale
+            forward = (5 + band * 3 + progress * 12) * scale
             cx = center[0] + math.cos(angle) * forward
             cy = center[1] + math.sin(angle) * forward
             points = []
-            for index in range(19):
-                arc_angle = angle - 1.55 + index / 18 * 3.10
+            for index in range(15):
+                arc_angle = angle - 1.45 + index / 14 * 2.90
                 points.append((round(cx + math.cos(arc_angle) * radius),
                                round(cy + math.sin(arc_angle) * radius)))
-            color = ((55, 180, 255, alpha // 2), (35, 220, 255, alpha),
-                     (175, 245, 255, alpha), (255, 255, 255, alpha))[band]
-            pygame.draw.lines(layer, color, False, points, max(2, 8 - band))
+            color = ((55, 185, 255, alpha // 2), (95, 228, 255, alpha),
+                     (235, 252, 255, alpha))[band]
+            pygame.draw.lines(layer, color, False, points, max(1, 5 - band))
 
-        # Long speed streaks make the dash direction readable.
+        # Crisp directional speed streaks make dash vector readable without clutter.
         for side in (-1, 0, 1):
-            side_x, side_y = -math.sin(angle) * side * 24, math.cos(angle) * side * 24
-            start_x = center[0] + side_x - math.cos(angle) * (35 + progress * 30)
-            start_y = center[1] + side_y - math.sin(angle) * (35 + progress * 30)
-            end_x = center[0] + side_x + math.cos(angle) * 44
-            end_y = center[1] + side_y + math.sin(angle) * 44
-            pygame.draw.line(layer, (105, 225, 255, alpha),
-                             (round(start_x), round(start_y)), (round(end_x), round(end_y)), 3)
-        screen.blit(layer, (x - 95, y - 95), special_flags=pygame.BLEND_RGBA_ADD)
+            side_x = -math.sin(angle) * side * 14 * scale
+            side_y = math.cos(angle) * side * 14 * scale
+            start_x = center[0] + side_x - math.cos(angle) * (21 + progress * 18) * scale
+            start_y = center[1] + side_y - math.sin(angle) * (21 + progress * 18) * scale
+            end_x = center[0] + side_x + math.cos(angle) * 26 * scale
+            end_y = center[1] + side_y + math.sin(angle) * 26 * scale
+            pygame.draw.line(layer, (115, 230, 255, alpha),
+                             (round(start_x), round(start_y)), (round(end_x), round(end_y)), 2)
+        screen.blit(layer, (x - half, y - half), special_flags=pygame.BLEND_RGBA_ADD)
 
 
 def draw_execution_effect(screen, execution, camera_x, camera_y, font):
@@ -1048,6 +1152,49 @@ class FloatingText:
         shadow.set_alpha(alpha)
         screen.blit(shadow, (round(self.x) + 1, round(self.y) + 1))
         screen.blit(surf, (round(self.x), round(self.y)))
+
+
+class PixelCombatPop:
+    """World-anchored rising bitmap pixel damage numbers and combat status popups."""
+    def __init__(self, text, wx, wy, color=(248, 246, 240), scale=2, duration=0.85,
+                 zone="overworld", vx=0.0):
+        self.text = str(text)
+        self.wx = float(wx)
+        self.wy = float(wy)
+        self.color = color
+        self.scale = max(1, int(scale))
+        self.timer = float(duration)
+        self.duration = max(0.05, float(duration))
+        self.zone = zone
+        self.vx = float(vx)
+        self.vy = -1.65
+
+    def update(self, dt):
+        self.timer -= dt
+        self.wx += self.vx * dt
+        self.wy += self.vy * dt
+        self.vy *= max(0.0, 1.0 - 3.2 * dt)
+        self.vx *= max(0.0, 1.0 - 4.0 * dt)
+        return self.timer > 0
+
+    def draw(self, screen, camera_x, camera_y, tile_size=LOCAL_TILE_SIZE):
+        if self.timer <= 0:
+            return
+        fade_ratio = min(1.0, self.timer / (self.duration * 0.38))
+        alpha = max(0, min(255, round(255 * fade_ratio)))
+        fg = pixel_text(self.text, self.scale, self.color)
+        outline = pixel_text(self.text, self.scale, (22, 12, 12))
+        sx = round(self.wx * tile_size - camera_x)
+        sy = round(self.wy * tile_size - camera_y)
+        rect = fg.get_rect(center=(sx, sy))
+        if alpha < 255:
+            fg = fg.copy()
+            outline = outline.copy()
+            fg.set_alpha(alpha)
+            outline.set_alpha(alpha)
+        for ox, oy in ((-1, 0), (1, 0), (0, -1), (0, 1), (1, 1)):
+            screen.blit(outline, rect.move(ox, oy))
+        screen.blit(fg, rect)
 
 
 class ToastNotification:
@@ -2490,6 +2637,20 @@ class GameSession:
         self.dash_direction = pygame.Vector2(0, -1)
         self.dash_effect_timer = 0.0
         self.dash_effects = []
+        self.dodge_invuln_timer = 0.0
+        self.dodge_flash_timer = 0.0
+        self.dodge_flash_color = (165, 248, 255, 215)
+        self.perfect_dodge_triggered = False
+        self.dodge_afterimages = []
+        self.afterimage_timer = 0.0
+        self.parry_timer = 0.0
+        self.parry_cooldown = 0.0
+        self.riposte_timer = 0.0
+        self.hit_stop_timer = 0.0
+        self.screen_shake_timer = 0.0
+        self.screen_shake_duration = 0.1
+        self.screen_shake_intensity = 0.0
+        self.combat_popups = []
         # Dash (Windstep) is earned: the Wandering Sage teaches it after the
         # player's first liberated island.  Restored from the save below.
         self.dash_unlocked = False
@@ -2836,6 +2997,9 @@ class GameSession:
             self.sage["leaving"] = 1.2
             self._sage_burst(self.sage["x"], self.sage["y"], 24)
         self.add_toast(tr("ability.toast", binding=self.dash_binding_label()), color=(170, 225, 255))
+        if self.network and self.network.connected:
+            self.network.unlock_dash()
+            self.net_timer = 0.05
         self.request_autosave()
         return True
 
@@ -3106,6 +3270,159 @@ class GameSession:
                 "life": self.combat_rng.uniform(.16, .28),
                 "color": ((255, 232, 143), (244, 142, 64), (255, 250, 220))[index % 3],
             })
+
+    def trigger_screen_shake(self, intensity=3.0, duration=0.12):
+        intensity = max(0.0, float(intensity))
+        duration = max(0.02, float(duration))
+        if self.screen_shake_timer <= 0 or intensity >= self.screen_shake_intensity:
+            self.screen_shake_intensity = intensity
+            self.screen_shake_duration = duration
+            self.screen_shake_timer = duration
+        else:
+            self.screen_shake_timer = max(self.screen_shake_timer, duration * 0.5)
+
+    def screen_shake_offset(self):
+        if self.screen_shake_timer <= 0 or self.screen_shake_intensity <= 0:
+            return 0, 0
+        ratio = max(0.0, min(1.0, self.screen_shake_timer / max(0.001, self.screen_shake_duration)))
+        amp = self.screen_shake_intensity * ratio
+        return (
+            round(math.sin(self.game_time * 197.0) * amp),
+            round(math.cos(self.game_time * 233.0) * amp * 0.72),
+        )
+
+    def spawn_combat_popup(self, text, wx, wy, color=(248, 246, 240), scale=2,
+                           duration=0.82, zone=None):
+        active_zone = ("boss_arena" if self.boss_active else "overworld") if zone is None else zone
+        jitter_x = self.combat_rng.uniform(-0.22, 0.22)
+        vx = self.combat_rng.uniform(-0.35, 0.35)
+        self.combat_popups.append(
+            PixelCombatPop(text, wx + jitter_x, wy, color=color, scale=scale,
+                           duration=duration, zone=active_zone, vx=vx)
+        )
+        if len(self.combat_popups) > 36:
+            self.combat_popups.pop(0)
+
+    def spawn_colored_burst(self, x, y, palette, count=12):
+        for index in range(count):
+            angle = self.combat_rng.random() * math.tau
+            speed = self.combat_rng.uniform(1.1, 3.2)
+            self.impact_particles.append({
+                "x": x, "y": y - .30,
+                "vx": math.cos(angle) * speed, "vy": math.sin(angle) * speed - 1.1,
+                "life": self.combat_rng.uniform(.20, .38),
+                "color": palette[index % len(palette)],
+            })
+
+    def _capture_dodge_afterimage(self):
+        if self.character_sheet is None or self.player_animation is None:
+            return
+        frame = self.character_sheet.frames[self.player_animation.facing][self.player_animation.frame].copy()
+        mask = pygame.mask.from_surface(frame, 20)
+        silhouette = mask.to_surface(setcolor=(120, 235, 255, 200), unsetcolor=(0, 0, 0, 0))
+        frame.blit(silhouette, (0, 0))
+        self.dodge_afterimages.append({
+            "x": self.player.x,
+            "y": self.player.y,
+            "surface": frame,
+            "anchor": self.character_sheet.ANCHOR,
+            "life": 0.24,
+            "max_life": 0.24,
+        })
+        if len(self.dodge_afterimages) > 18:
+            self.dodge_afterimages.pop(0)
+
+    def _trigger_perfect_dodge(self, wx=None, wy=None):
+        if not self.perfect_dodge_triggered:
+            self.perfect_dodge_triggered = True
+            refund = self.current_dodge_max_cooldown() * 0.5
+            self.dash_cooldown = max(0.0, self.dash_cooldown - refund)
+        px = self.player.x if wx is None else wx
+        py = self.player.y if wy is None else wy
+        self.dodge_flash_timer = 0.22
+        self.dodge_flash_color = (165, 248, 255, 220)
+        self.trigger_screen_shake(3.0, 0.12)
+        self.spawn_colored_burst(px, py, ((115, 235, 255), (235, 252, 255), (80, 190, 255)), 10)
+        self.spawn_combat_popup(tr("combat.dodge"), px, py - 1.15, (125, 245, 255), scale=2, duration=0.90)
+
+    def _trigger_parry_success(self, wx=None, wy=None, stunned_enemy=None):
+        px = self.player.x if wx is None else wx
+        py = self.player.y if wy is None else wy
+        self.parry_timer = 0.0
+        self.riposte_timer = RIPOSTE_DURATION
+        self.damage_cooldown = max(self.damage_cooldown, 0.25)
+        self.hit_stop_timer = 0.06
+        self.dodge_flash_timer = 0.18
+        self.dodge_flash_color = (255, 232, 108, 225)
+        self.trigger_screen_shake(7.0, 0.22)
+        self.spawn_colored_burst(px, py, ((255, 224, 78), (255, 250, 200), (248, 164, 48)), 18)
+        self.spawn_combat_popup(tr("combat.parry"), px, py - 1.25, (255, 224, 82), scale=2, duration=0.95)
+        self._play_random_sfx(("sword_slice_1", "sword_slice_2"), "combat", restart_if_busy=True)
+        if stunned_enemy is not None:
+            stunned_enemy.stun_timer = MONSTER_STUN_DURATION
+            stunned_enemy.attack_timer = 0.0
+            stunned_enemy.state = "stunned"
+            dx = stunned_enemy.x - self.player.x
+            dy = stunned_enemy.y - self.player.y
+            dist = max(0.001, math.hypot(dx, dy))
+            stunned_enemy.vx = dx / dist * 3.8
+            stunned_enemy.vy = dy / dist * 3.8
+            self.spawn_combat_popup(
+                tr("combat.stunned"), stunned_enemy.x, stunned_enemy.y - 1.25,
+                (255, 198, 88), scale=1, duration=0.95,
+            )
+
+    def sync_combat_events(self):
+        if not (self.network and self.network.connected):
+            return
+        with self.network.lock:
+            events = list(getattr(self.network, 'combat_events', []))
+            if hasattr(self.network, 'combat_events'):
+                self.network.combat_events.clear()
+            server_riposte = float(getattr(self.network, 'riposte_remaining', 0.0))
+        if getattr(self.network, 'defensive_combat', False):
+            if server_riposte > 0.0:
+                self.riposte_timer = max(self.riposte_timer, server_riposte)
+            elif self.riposte_timer > 0.0 and not events:
+                # Server consumed or expired riposte; keep synced cleanly.
+                self.riposte_timer = min(self.riposte_timer, server_riposte)
+        for ev in events:
+            if not isinstance(ev, dict):
+                continue
+            etype = ev.get('type')
+            ex = float(ev.get('x', self.player.x))
+            ey = float(ev.get('y', self.player.y))
+            ezone = ev.get('zone')
+            if etype == 'parry':
+                self._trigger_parry_success(self.player.x, self.player.y)
+                if ev.get('stunned'):
+                    self.spawn_combat_popup(
+                        tr("combat.stunned"), ex, ey - 1.25, (255, 198, 88),
+                        scale=1, duration=0.95, zone=ezone,
+                    )
+            elif etype == 'perfect_dodge':
+                self._trigger_perfect_dodge(self.player.x, self.player.y)
+            elif etype == 'hit_dealt':
+                dmg = max(1, round(float(ev.get('damage', 1))))
+                crit = bool(ev.get('crit', False))
+                riposte = bool(ev.get('riposte', False))
+                pop_col = (255, 224, 72) if (crit or riposte) else (248, 246, 240)
+                self.spawn_combat_popup(
+                    str(dmg), ex, ey - 0.85, pop_col,
+                    scale=(3 if riposte else 2), duration=0.85, zone=ezone,
+                )
+                if riposte:
+                    self.riposte_timer = 0.0
+                    self.dodge_flash_timer = 0.14
+                    self.dodge_flash_color = (255, 232, 108, 200)
+                    self.spawn_colored_burst(ex, ey, ((255, 224, 78), (255, 250, 205), (255, 165, 45)), 14)
+                    self.spawn_combat_popup(
+                        tr("combat.riposte"), ex, ey - 1.35, (255, 236, 115),
+                        scale=2, duration=0.95, zone=ezone,
+                    )
+                    self.trigger_screen_shake(5.5, 0.16)
+                else:
+                    self.trigger_screen_shake(4.2 if crit else 2.2, 0.13 if crit else 0.09)
 
     def spawn_loot(self, x, y, item, count=1):
         drop = LootDrop(f"loot:{self.seed}:{self.next_loot_id}", x, y, item, count,
@@ -3567,6 +3884,11 @@ class GameSession:
         self.boss_attack_id = None
         self.combat.state = "idle"
         self.combat.queued_kind = None
+        self.dash_timer = 0.0
+        self.parry_timer = 0.0
+        self.dodge_afterimages.clear()
+        self.dash_effects.clear()
+        self.impact_particles.clear()
         self.player_knockback.update(0, 0)
         self.damage_cooldown = max(self.damage_cooldown, .5)
         self.paused = self.map_open = self.inventory_open = self.trade_open = False
@@ -3592,6 +3914,11 @@ class GameSession:
         self.cam_x, self.cam_y = get_local_camera(self.player)
         self.combat.state = "idle"
         self.combat.queued_kind = None
+        self.dash_timer = 0.0
+        self.parry_timer = 0.0
+        self.dodge_afterimages.clear()
+        self.dash_effects.clear()
+        self.impact_particles.clear()
         self.player_knockback.update(0, 0)
         self.damage_cooldown = .7
         self.request_autosave()
@@ -3620,8 +3947,32 @@ class GameSession:
             return
         self.damage_cooldown = max(0.0, self.damage_cooldown - dt)
         self.player_hit_flash = max(0.0, self.player_hit_flash - dt)
+        self.dodge_invuln_timer = max(0.0, self.dodge_invuln_timer - dt)
+        self.dodge_flash_timer = max(0.0, self.dodge_flash_timer - dt)
+        self.dash_cooldown = max(0.0, self.dash_cooldown - dt)
+        self.parry_timer = max(0.0, self.parry_timer - dt)
+        self.parry_cooldown = max(0.0, self.parry_cooldown - dt)
+        self.riposte_timer = max(0.0, self.riposte_timer - dt)
+        self.screen_shake_timer = max(0.0, self.screen_shake_timer - dt)
+        self.energy = min(self.max_energy, self.energy + 7.0 * dt)
+        for effect in self.dash_effects:
+            effect["life"] -= dt
+        self.dash_effects = [effect for effect in self.dash_effects if effect["life"] > 0]
+        for ghost in self.dodge_afterimages:
+            ghost["life"] -= dt
+        self.dodge_afterimages = [g for g in self.dodge_afterimages if g["life"] > 0]
+        for particle in self.impact_particles:
+            particle["life"] -= dt
+            particle["x"] += particle["vx"] * dt
+            particle["y"] += particle["vy"] * dt
+            particle["vy"] += 5.0 * dt
+        self.impact_particles = [p for p in self.impact_particles if p["life"] > 0]
+        self.combat_popups = [pop for pop in self.combat_popups if pop.update(dt)]
         self.pvp_hit_flashes = {pid: life - dt for pid, life in self.pvp_hit_flashes.items()
                                 if life - dt > 0}
+        if not online_authority and self.hit_stop_timer > 0:
+            self.hit_stop_timer = max(0.0, self.hit_stop_timer - dt)
+            return
         if self.boss_completion_pending:
             # Keep the encounter on the existing window long enough for its result
             # overlay and terminal particles to be visible before restoring the
@@ -3647,20 +3998,43 @@ class GameSession:
                 )
                 self.net_timer = 0.0
                 self.sync_treant_network_progress()
+                self.sync_combat_events()
             self.update_characters(dt, 0.0)
             return
         old = (self.player.x, self.player.y)
-        keys = pygame.key.get_pressed()
-        direction = pygame.Vector2(
-            int(keys[pygame.K_d] or keys[pygame.K_RIGHT]) - int(keys[pygame.K_a] or keys[pygame.K_LEFT]),
-            int(keys[pygame.K_s] or keys[pygame.K_DOWN]) - int(keys[pygame.K_w] or keys[pygame.K_UP]),
-        )
-        if direction.length_squared() and not self.dialogue.active:
-            direction = direction.normalize()
-            desired = (self.player.x + direction.x * PLAYER_SPEED * dt,
-                       self.player.y + direction.y * PLAYER_SPEED * dt)
-            self.player.update(self.treant_encounter.constrain_motion(old, desired))
-            self.facing = ("right" if direction.x > 0 else "left") if abs(direction.x) > abs(direction.y) else ("down" if direction.y > 0 else "up")
+        if self.dash_timer > 0:
+            step = min(dt, self.dash_timer)
+            self.dash_timer = max(0.0, self.dash_timer - dt)
+            speed = DASH_SPEED * (.75 + .25 * self.dash_power)
+            desired = (self.player.x + self.dash_direction.x * speed * step,
+                       self.player.y + self.dash_direction.y * speed * step)
+            constrained = self.treant_encounter.constrain_motion(old, desired)
+            self.player.update(constrained)
+            self.afterimage_timer -= dt
+            if self.afterimage_timer <= 0:
+                self.afterimage_timer = 0.032
+                self._capture_dodge_afterimage()
+            self.dash_effect_timer -= dt
+            if self.dash_effect_timer <= 0 and len(self.dash_effects) < 18:
+                self.dash_effect_timer = 0.055
+                vfx_scale = 0.75 + 0.25 * self.dash_power
+                self.dash_effects.append({
+                    "x": self.player.x, "y": self.player.y,
+                    "angle": math.atan2(self.dash_direction.y, self.dash_direction.x),
+                    "life": .26, "max_life": .26, "scale": vfx_scale,
+                })
+        else:
+            keys = pygame.key.get_pressed()
+            direction = pygame.Vector2(
+                int(keys[pygame.K_d] or keys[pygame.K_RIGHT]) - int(keys[pygame.K_a] or keys[pygame.K_LEFT]),
+                int(keys[pygame.K_s] or keys[pygame.K_DOWN]) - int(keys[pygame.K_w] or keys[pygame.K_UP]),
+            )
+            if direction.length_squared() and not self.dialogue.active:
+                direction = direction.normalize()
+                desired = (self.player.x + direction.x * PLAYER_SPEED * dt,
+                           self.player.y + direction.y * PLAYER_SPEED * dt)
+                self.player.update(self.treant_encounter.constrain_motion(old, desired))
+                self.facing = ("right" if direction.x > 0 else "left") if abs(direction.x) > abs(direction.y) else ("down" if direction.y > 0 else "up")
 
         # Reuse the normal sword timing, damage, range and animation.  The boss
         # accepts a unique swing id only once, so one visual attack cannot double-hit.
@@ -3687,15 +4061,35 @@ class GameSession:
                         )
                         self.combat.hit_targets.add("treant-requested")
                 else:
+                    riposte_hit = self.riposte_timer > 0
+                    dealt = profile["damage"] * (2 if riposte_hit else 1)
                     accepted = self.treant_encounter.register_player_attack(PlayerAttack(
                         self.boss_attack_id, str(self.my_player_id()), x, y, width, height,
-                        profile["damage"], 0.0,
+                        dealt, 0.0,
                     ))
-                if accepted:
-                    if not online_authority:
+                    if accepted:
                         self.combat.hit_targets.add("treant")
-                        self.combat.hit_stop = .045
+                        self.combat.hit_stop = .055 if riposte_hit else .045
                         self.combat.impact_pulse = .16
+                        bx, by = self.treant_encounter.boss_x, self.treant_encounter.boss_y - 0.85
+                        is_crit = riposte_hit or self.combat.combo_step >= 3 or self.combat.attack_kind == "dash"
+                        self.spawn_combat_popup(
+                            str(round(dealt)), bx, by,
+                            (255, 224, 72) if is_crit else (248, 246, 240),
+                            scale=(3 if riposte_hit else 2), duration=0.85, zone="boss_arena",
+                        )
+                        if riposte_hit:
+                            self.riposte_timer = 0.0
+                            self.dodge_flash_timer = 0.14
+                            self.dodge_flash_color = (255, 232, 108, 200)
+                            self.spawn_colored_burst(bx, by, ((255, 224, 78), (255, 250, 205), (255, 165, 45)), 14)
+                            self.spawn_combat_popup(
+                                tr("combat.riposte"), bx, by - 0.55, (255, 236, 115),
+                                scale=2, duration=0.95, zone="boss_arena",
+                            )
+                            self.trigger_screen_shake(5.5, 0.16)
+                        else:
+                            self.trigger_screen_shake(4.0 if is_crit else 2.2, 0.12 if is_crit else 0.09)
         else:
             self.boss_attack_id = None
 
@@ -3723,6 +4117,7 @@ class GameSession:
                 )
                 self.net_timer = 0.0
                 self.sync_treant_network_progress()
+                self.sync_combat_events()
             self.previous_pos = tuple(self.player)
             self.update_characters(dt, math.hypot(dx, dy) / max(dt, 1e-6))
             return
@@ -3730,11 +4125,24 @@ class GameSession:
         self.treant_encounter.update(dt, self.boss_player_state())
         completion = None
         for emitted in self.treant_encounter.consume_events():
-            if emitted.type == PLAYER_HIT and self.damage_cooldown <= 0:
-                self.health = max(0, self.health - emitted.data.get("damage", 0))
-                self.damage_cooldown = float(emitted.data.get("invulnerability", .7))
-                self.player_hit_flash = .18
-                self.player_knockback.update(emitted.data.get("knockback", (0, 0)))
+            if emitted.type == PLAYER_HIT:
+                attack_name = emitted.data.get("attack", "arm")
+                if self.parry_timer > 0 and attack_name == "arm":
+                    self._trigger_parry_success(self.player.x, self.player.y)
+                elif self.dodge_invuln_timer > 0:
+                    self._trigger_perfect_dodge(self.player.x, self.player.y)
+                elif self.damage_cooldown <= 0:
+                    dmg = round(float(emitted.data.get("damage", 0)))
+                    self.health = max(0, self.health - dmg)
+                    self.damage_cooldown = float(emitted.data.get("invulnerability", .7))
+                    self.player_hit_flash = .18
+                    self.player_knockback.update(emitted.data.get("knockback", (0, 0)))
+                    if dmg > 0:
+                        self.spawn_combat_popup(
+                            f"-{dmg}", self.player.x, self.player.y - 0.95,
+                            (255, 78, 68), scale=2, duration=0.90, zone="boss_arena",
+                        )
+                        self.trigger_screen_shake(6.5 if attack_name == "earthquake" else 5.0, 0.18)
             elif emitted.type == BOSS_DAMAGED:
                 self.award_combat_xp(max(1, round(emitted.data.get("damage", 1))), "treant")
             elif emitted.type == ENCOUNTER_COMPLETED:
@@ -3851,6 +4259,11 @@ class GameSession:
                 self.boss_attack_id = None
                 self.combat.state = "idle"
                 self.combat.queued_kind = None
+                self.dash_timer = 0.0
+                self.parry_timer = 0.0
+                self.dodge_afterimages.clear()
+                self.dash_effects.clear()
+                self.impact_particles.clear()
                 self.player_knockback.update(0, 0)
                 self.paused = self.map_open = self.inventory_open = self.trade_open = False
                 self.dialogue.active = False
@@ -3866,13 +4279,20 @@ class GameSession:
             if isinstance(position, (list, tuple)) and len(position) == 2:
                 sx, sy = float(position[0]), float(position[1])
                 desync = math.hypot(sx - self.player.x, sy - self.player.y)
-                if entered_arena or damaged_or_knocked or desync > 2.5:
+                snap_limit = 4.5 if (self.dash_timer > 0 or self.dodge_invuln_timer > 0) else 3.2
+                if entered_arena or damaged_or_knocked or desync > snap_limit:
                     self.player.update(sx, sy)
                     self.previous_pos = tuple(self.player)
             server_health = max(0, min(self.max_health, float(state.get('health', self.health))))
             if server_health < self.health:
+                dmg = max(1, round(self.health - server_health))
                 self.player_hit_flash = .18
                 self.damage_cooldown = max(self.damage_cooldown, .42)
+                self.spawn_combat_popup(
+                    f"-{dmg}", self.player.x, self.player.y - 0.95,
+                    (255, 78, 68), scale=2, duration=0.90, zone="boss_arena",
+                )
+                self.trigger_screen_shake(5.5, 0.17)
             self.health = server_health
             self.combat_xp = max(self.combat_xp, int(getattr(self.network, 'combat_xp', self.combat_xp)))
             self.network_combat_revision = getattr(self.network, 'combat_revision', self.network_combat_revision)
@@ -3995,45 +4415,96 @@ class GameSession:
                 closest_distance, closest = distance, port
         return closest, closest_distance
 
-    def start_dash(self, direction=(0, -1)):
+    def current_dodge_max_cooldown(self):
+        return DASH_COOLDOWN
+
+    def current_move_vector(self):
+        keys = pygame.key.get_pressed()
+        vx = int(keys[pygame.K_d] or keys[pygame.K_RIGHT]) - int(keys[pygame.K_a] or keys[pygame.K_LEFT])
+        vy = int(keys[pygame.K_s] or keys[pygame.K_DOWN]) - int(keys[pygame.K_w] or keys[pygame.K_UP])
+        if vx or vy:
+            return pygame.Vector2(vx, vy).normalize()
+        fx, fy = {"up": (0, -1), "down": (0, 1), "left": (-1, 0), "right": (1, 0)}.get(self.facing, (0, 1))
+        return pygame.Vector2(fx, fy)
+
+    def start_dodge(self, direction=None):
         if not self.dash_unlocked:
             return False
         if (self.dash_timer > 0 or self.is_sailing or self.map_open
                 or self.dialogue.active or self.player_exhaust_timer > 0):
             return False
         charge = self.dash_charge_ratio
-        if charge <= .05:
+        if charge < DODGE_MIN_CHARGE:
             return False
-        dash_direction = pygame.Vector2(direction)
-        if dash_direction.length_squared() <= .001:
-            dash_direction.update(0, -1)
-        dash_direction.normalize_ip()
+        duration = DASH_DURATION * charge
+        if direction is None:
+            dash_direction = self.current_move_vector()
+        else:
+            dash_direction = pygame.Vector2(direction)
+            if dash_direction.length_squared() <= .001:
+                dash_direction = self.current_move_vector()
+            else:
+                dash_direction.normalize_ip()
         self.dash_direction = dash_direction
         self.dash_power = charge
-        self.dash_timer = DASH_DURATION * charge
+        self.dash_timer = duration
         self.dash_cooldown = DASH_COOLDOWN
+        scaled_iframes = DODGE_IFRAMES * (0.40 + 0.60 * charge)
+        self.dodge_invuln_timer = max(self.dodge_invuln_timer, scaled_iframes)
+        self.perfect_dodge_triggered = False
+        self.parry_timer = 0.0
         self.energy = max(0, self.energy - round(12 * charge))
-        self.dash_effect_timer = 0.0
-        self.damage_cooldown = max(self.damage_cooldown, .12 + .18 * charge)
+        self.dash_effect_timer = 0.055
+        self.afterimage_timer = 0.025
         self.facing = ("right" if dash_direction.x > 0 else "left") if abs(dash_direction.x) > abs(dash_direction.y) else (
             "down" if dash_direction.y > 0 else "up")
-        for index in range(1 + round(2 * charge)):
-            delay = index * .035
-            self.dash_effects.append({"x": self.player.x, "y": self.player.y,
-                                      "angle": math.atan2(dash_direction.y, dash_direction.x),
-                                      "life": .34 + delay, "max_life": .34 + delay})
+        self._capture_dodge_afterimage()
+        # Layered toned-down wind crescents + spark burst scaled by dash charge.
+        angle = math.atan2(dash_direction.y, dash_direction.x)
+        vfx_scale = 0.75 + 0.25 * charge
+        burst_waves = 2 if charge >= 0.70 else 1
+        for index in range(burst_waves):
+            delay = index * .04
+            self.dash_effects.append({
+                "x": self.player.x, "y": self.player.y,
+                "angle": angle, "life": .26 + delay, "max_life": .26 + delay,
+                "scale": vfx_scale,
+            })
+        spark_count = max(2, round(6 * charge))
+        palette = ((95, 225, 255), (235, 252, 255), (65, 185, 255))
+        self.spawn_colored_burst(self.player.x, self.player.y, palette, spark_count)
+        if self.network and self.network.connected:
+            self.network.trigger_dodge(power=charge)
+            self.net_timer = 0.05
+        return True
+
+    def start_dash(self, direction=(0, -1)):
+        return self.start_dodge(direction)
+
+    def start_parry(self):
+        if (self.parry_cooldown > 0 or self.parry_timer > 0 or self.dash_timer > 0
+                or self.is_sailing or self.map_open or self.dialogue.active
+                or self.player_exhaust_timer > 0):
+            return False
+        self.parry_timer = PARRY_DURATION
+        self.parry_cooldown = PARRY_COOLDOWN
+        self._play_random_sfx(("sword_slice_1", "sword_slice_2"), "combat", restart_if_busy=True)
+        if self.network and self.network.connected:
+            self.network.trigger_parry()
+            self.net_timer = 0.05
         return True
 
     @property
     def dash_charge_ratio(self):
-        return max(0.0, min(1.0, 1.0 - self.dash_cooldown / DASH_COOLDOWN))
+        max_cd = self.current_dodge_max_cooldown()
+        return max(0.0, min(1.0, 1.0 - self.dash_cooldown / max(0.01, max_cd)))
 
     def update_dash_movement(self, dt):
         if self.dash_timer <= 0:
             return False
         step = min(dt, self.dash_timer)
         self.dash_timer = max(0.0, self.dash_timer - dt)
-        speed = DASH_SPEED * (.65 + .35 * self.dash_power)
+        speed = DASH_SPEED * (.75 + .25 * self.dash_power)
         target_x = self.player.x + self.dash_direction.x * speed * step
         target_y = self.player.y + self.dash_direction.y * speed * step
         moved = False
@@ -4046,12 +4517,20 @@ class GameSession:
         if not moved:
             self.dash_timer = 0.0
 
+        self.afterimage_timer -= dt
+        if self.afterimage_timer <= 0:
+            self.afterimage_timer = 0.032
+            self._capture_dodge_afterimage()
+
         self.dash_effect_timer -= dt
-        while self.dash_effect_timer <= 0 and len(self.dash_effects) < 36:
-            self.dash_effect_timer += .025
-            self.dash_effects.append({"x": self.player.x, "y": self.player.y,
-                                      "angle": math.atan2(self.dash_direction.y, self.dash_direction.x),
-                                      "life": .32, "max_life": .32})
+        if self.dash_effect_timer <= 0 and len(self.dash_effects) < 18:
+            self.dash_effect_timer = 0.055
+            vfx_scale = 0.75 + 0.25 * self.dash_power
+            self.dash_effects.append({
+                "x": self.player.x, "y": self.player.y,
+                "angle": math.atan2(self.dash_direction.y, self.dash_direction.x),
+                "life": .26, "max_life": .26, "scale": vfx_scale,
+            })
         return True
 
     def fire_arrow(self, mouse_pos):
@@ -4168,6 +4647,7 @@ class GameSession:
         enemies_authoritative = self.has_enemy_authority()
         was_attacking = self.combat.attacking
         prev_timer = self.combat.timer
+        riposte_active = self.riposte_timer > 0 and not enemies_authoritative
         targets = (([] if enemies_authoritative else self.quest_system.monsters)
                    + ([] if animals_authoritative else self.animal_system.animals))
         hits = self.combat.update(dt, self.player, self.facing, targets,
@@ -4176,15 +4656,36 @@ class GameSession:
                                       self.animal_system.suitable_step(
                                           entity, x, y, lambda px, py: can_stand(self.world, px, py, False))
                                       if entity.kind in ("sheep", "cow")
-                                      else can_stand(self.world, x, y, False)))
+                                      else can_stand(self.world, x, y, False)),
+                                  damage_multiplier=(2.0 if riposte_active else 1.0))
         if self.combat.attacking and (not was_attacking or self.combat.timer < prev_timer):
             self.entity_attack_sequence += 1
             self.current_swing_id = f"sw:{self.entity_attack_sequence}"
         elif not self.combat.attacking:
             self.current_swing_id = None
+        if hits and riposte_active:
+            self.riposte_timer = 0.0
+            self.dodge_flash_timer = 0.14
+            self.dodge_flash_color = (255, 232, 108, 200)
+            self.trigger_screen_shake(5.5, 0.16)
         for target, damage, defeated in hits:
             self.spawn_impact(target.x, target.y, 8 if defeated else 5)
             self.award_combat_xp(1 if target.kind in ("sheep", "cow") else max(1, damage), target.kind)
+            is_crit = riposte_active or self.combat.combo_step >= 3 or self.combat.attack_kind == "dash" or defeated
+            self.spawn_combat_popup(
+                str(round(damage)), target.x, target.y - 0.85,
+                (255, 224, 72) if is_crit else (248, 246, 240),
+                scale=(3 if riposte_active else 2), duration=0.85,
+            )
+            if riposte_active:
+                self.spawn_colored_burst(target.x, target.y,
+                                         ((255, 224, 78), (255, 250, 205), (255, 165, 45)), 14)
+                self.spawn_combat_popup(
+                    tr("combat.riposte"), target.x, target.y - 1.35, (255, 236, 115),
+                    scale=2, duration=0.95,
+                )
+            else:
+                self.trigger_screen_shake(4.2 if is_crit else 2.2, 0.13 if is_crit else 0.09)
             if target.kind in ("sheep", "cow") and target.alive:
                 self.animal_system.flee(target, self.player.x, self.player.y)
         self.update_tree_sword_hits()
@@ -4206,23 +4707,33 @@ class GameSession:
             attackers = self.enemy_ai.update(
                 dt, self.player, self.quest_system.monsters, player_island,
                 lambda x, y: can_stand(self.world, x, y, False))
-            if attackers and self.damage_cooldown <= 0:
+            if attackers:
                 strongest = max(attackers, key=lambda enemy: enemy.damage)
-                self.health -= strongest.damage
-                self.damage_cooldown = .62
-                self.player_hit_flash = .16
-                push = pygame.Vector2(self.player.x - strongest.x, self.player.y - strongest.y)
-                if push.length_squared() > .001:
-                    self.player_knockback = push.normalize() * 5.2
-                self.spawn_impact(self.player.x, self.player.y, 5)
-                self.add_toast(tr("toast.creature_hit", creature=creature_name(strongest.kind),
-                                  damage=strongest.damage),
-                               color=(255, 115, 95))
-                # Gathering windows lock movement; an attack interrupts them so the
-                # player can fight back instead of standing helpless.
-                for activity in (self.wood_game, self.stone_game, self.grain_game):
-                    if activity.active and getattr(activity, "state", None) != "FALL":
-                        activity.close()
+                if self.parry_timer > 0:
+                    self._trigger_parry_success(self.player.x, self.player.y, stunned_enemy=strongest)
+                elif self.dodge_invuln_timer > 0:
+                    self._trigger_perfect_dodge(self.player.x, self.player.y)
+                elif self.damage_cooldown <= 0:
+                    self.health -= strongest.damage
+                    self.damage_cooldown = .62
+                    self.player_hit_flash = .16
+                    push = pygame.Vector2(self.player.x - strongest.x, self.player.y - strongest.y)
+                    if push.length_squared() > .001:
+                        self.player_knockback = push.normalize() * 5.2
+                    self.spawn_impact(self.player.x, self.player.y, 5)
+                    self.spawn_combat_popup(
+                        f"-{strongest.damage}", self.player.x, self.player.y - 0.95,
+                        (255, 78, 68), scale=2, duration=0.90,
+                    )
+                    self.trigger_screen_shake(5.0, 0.16)
+                    self.add_toast(tr("toast.creature_hit", creature=creature_name(strongest.kind),
+                                      damage=strongest.damage),
+                                   color=(255, 115, 95))
+                    # Gathering windows lock movement; an attack interrupts them so the
+                    # player can fight back instead of standing helpless.
+                    for activity in (self.wood_game, self.stone_game, self.grain_game):
+                        if activity.active and getattr(activity, "state", None) != "FALL":
+                            activity.close()
         for arrow in self.arrows:
             arrow["x"] += arrow["vx"] * dt
             arrow["y"] += arrow["vy"] * dt
@@ -4240,6 +4751,12 @@ class GameSession:
                         enemy.hit_flash = .16
                         arrow["life"] = 0
                         self.spawn_impact(enemy.x, enemy.y, 5)
+                        self.spawn_combat_popup(
+                            str(round(damage)), enemy.x, enemy.y - 0.85,
+                            (255, 224, 72) if enemy.health <= 0 else (248, 246, 240),
+                            scale=2, duration=0.80,
+                        )
+                        self.trigger_screen_shake(2.2, 0.09)
                         self.award_combat_xp(damage, enemy.kind)
                         if enemy.health <= 0:
                             enemy.alive = False
@@ -4255,6 +4772,11 @@ class GameSession:
                         animal.hit_flash = .16
                         arrow["life"] = 0
                         self.spawn_impact(animal.x, animal.y, 5)
+                        self.spawn_combat_popup(
+                            str(round(damage)), animal.x, animal.y - 0.80,
+                            (248, 246, 240), scale=2, duration=0.75,
+                        )
+                        self.trigger_screen_shake(1.8, 0.08)
                         self.award_combat_xp(1, animal.kind)
                         if animal.health <= 0:
                             animal.alive = False
@@ -4302,6 +4824,8 @@ class GameSession:
                 self.health -= damage
                 self.damage_cooldown = .75
                 self.boat_speed *= .45
+                self.spawn_combat_popup(f"-{damage}", self.player.x, self.player.y - 0.95, (255, 78, 68), scale=2, duration=0.90)
+                self.trigger_screen_shake(5.5, 0.17)
                 self.add_toast(tr("toast.cannonball", damage=damage), color=(255, 95, 75))
         else:
             self._extrapolate_authoritative_cannonballs(dt)
@@ -4319,9 +4843,16 @@ class GameSession:
                                 target_type="ship", attack_id=arrow.get("attack_id")):
                             arrow["life"] = 0
                     else:
-                        ship.health -= arrow.get("damage", 2)
+                        dmg = arrow.get("damage", 2)
+                        ship.health -= dmg
                         ship.hit_flash = .16
                         arrow["life"] = 0
+                        self.spawn_combat_popup(
+                            str(round(dmg)), ship.x, ship.y - 0.85,
+                            (255, 224, 72) if ship.health <= 0 else (248, 246, 240),
+                            scale=2, duration=0.80,
+                        )
+                        self.trigger_screen_shake(2.5, 0.10)
                         if ship.health <= 0:
                             ship.alive = False
                             self.add_resource(self.loot_rng.choice(("Odun", "Tas", "Balik")), 3)
@@ -4339,6 +4870,8 @@ class GameSession:
                     self.health -= 1
                     self.damage_cooldown = .7
                     self.boat_speed *= -.25
+                    self.spawn_combat_popup("-1", self.player.x, self.player.y - 0.95, (255, 78, 68), scale=2, duration=0.85)
+                    self.trigger_screen_shake(4.5, 0.15)
                     self.add_toast(tr("toast.pirate_ram"), color=(255, 105, 85))
                     break
 
@@ -4405,8 +4938,10 @@ class GameSession:
                 # turn the visible victory/defeat transition into a different result.
                 return None
             direction_keys = {
-                pygame.K_w: "up", pygame.K_UP: "up", pygame.K_s: "down", pygame.K_DOWN: "down",
-                pygame.K_a: "left", pygame.K_LEFT: "left", pygame.K_d: "right", pygame.K_RIGHT: "right",
+                pygame.K_w: ("up", (0, -1)), pygame.K_UP: ("up", (0, -1)),
+                pygame.K_s: ("down", (0, 1)), pygame.K_DOWN: ("down", (0, 1)),
+                pygame.K_a: ("left", (-1, 0)), pygame.K_LEFT: ("left", (-1, 0)),
+                pygame.K_d: ("right", (1, 0)), pygame.K_RIGHT: ("right", (1, 0)),
             }
             if event.type == pygame.KEYDOWN:
                 if event.key == pygame.K_ESCAPE:
@@ -4415,18 +4950,26 @@ class GameSession:
                         self.network.retreat_treant_boss()
                     else:
                         self.leave_treant_boss(EncounterResult.DEFEAT, "retreat")
+                elif event.key in (pygame.K_LSHIFT, pygame.K_RSHIFT) and not getattr(event, "repeat", False):
+                    self.start_dodge()
+                elif event.key == pygame.K_l and not getattr(event, "repeat", False):
+                    self.start_parry()
                 elif event.key in (pygame.K_j, pygame.K_SPACE) and self.equipment.get("sword"):
-                    self.combat.start_attack("normal")
+                    is_wave = self.dash_timer > 0 and self.dash_unlocked
+                    self.combat.start_attack("dash" if is_wave else "normal",
+                                             self.dash_power if is_wave else 1.0)
                 elif event.key == pygame.K_k and self.equipment.get("sword"):
                     self.combat.start_attack("crouch")
                 elif (event.key in direction_keys and not getattr(event, "repeat", False)
                       and self.dash_unlocked):
-                    direction_name = direction_keys[event.key]
+                    direction_name, vec = direction_keys[event.key]
                     if self.game_time - self.last_direction_tap[direction_name] <= .28:
-                        self.combat.start_attack("dash", self.dash_power)
+                        self.start_dodge(vec)
                         self.last_direction_tap[direction_name] = -10.0
                     else:
                         self.last_direction_tap[direction_name] = self.game_time
+            elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 3:
+                self.start_parry()
             return None
 
         # Victory / Defeat Modal Handling
@@ -4685,9 +5228,13 @@ class GameSession:
                         elif node.type == "Tas": self.stone_game.open(node)
                         elif node.type == "Tahil": self.grain_game.open(node)
 
+            elif event.key in (pygame.K_LSHIFT, pygame.K_RSHIFT) and not getattr(event, "repeat", False) and not self.map_open and not self.is_sailing:
+                self.start_dodge()
+            elif event.key == pygame.K_l and not getattr(event, "repeat", False) and not self.map_open and not self.is_sailing:
+                self.start_parry()
             elif event.key in (pygame.K_j, pygame.K_SPACE) and not self.map_open and not self.is_sailing:
                 if self.equipment.get("sword"):
-                    is_dash = self.dash_timer > 0
+                    is_dash = self.dash_timer > 0 and self.dash_unlocked
                     self.combat.start_attack("dash" if is_dash else "normal",
                                              self.dash_power if is_dash else 1.0)
             elif event.key == pygame.K_k and not self.map_open and not self.is_sailing:
@@ -4708,6 +5255,10 @@ class GameSession:
                         self.player.x = port.spawn[0]
                         self.player.y = port.spawn[1]
                         self.sail_raised = True
+
+        elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 3:
+            if not self.map_open and not self.is_sailing:
+                self.start_parry()
 
         elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
             if self.map_button.collidepoint(logical_pos):
@@ -4830,6 +5381,7 @@ class GameSession:
             monster.state = data.get('state', monster.state)
             monster.attack_timer = float(data.get('attack_timer', monster.attack_timer))
             monster.attack_windup = float(data.get('attack_windup', monster.attack_windup))
+            monster.stun_timer = float(data.get('stun_timer', getattr(monster, 'stun_timer', 0.0)))
             monster.facing = data.get('facing', monster.facing)
             monster.walk_phase = float(data.get('walk_phase', monster.walk_phase))
             if monster.health < old_health:
@@ -4956,6 +5508,7 @@ class GameSession:
             self.net_timer = 0.0
             self.sync_resources(0)
             self.sync_treant_network_progress()
+            self.sync_combat_events()
             if self.boss_active:
                 self._update_audio(dt)
                 self.floating_texts = [ft for ft in self.floating_texts if ft.update(dt)]
@@ -5016,6 +5569,12 @@ class GameSession:
                 self.damage_cooldown = max(self.damage_cooldown, .45)
                 self.player_hit_flash = .16
                 self.spawn_impact(self.player.x, self.player.y, 5)
+                if damage_taken > 0:
+                    self.spawn_combat_popup(
+                        f"-{round(damage_taken)}", self.player.x, self.player.y - 0.95,
+                        (255, 78, 68), scale=2, duration=0.90,
+                    )
+                    self.trigger_screen_shake(5.0, 0.16)
                 if source_type == 'monster':
                     self.add_toast(
                         tr("toast.creature_hit",
@@ -5043,9 +5602,27 @@ class GameSession:
         if self.player_exhaust_timer > 0:
             self.player_exhaust_timer -= dt
         self.dash_cooldown = max(0.0, self.dash_cooldown - dt)
+        self.dodge_invuln_timer = max(0.0, self.dodge_invuln_timer - dt)
+        self.dodge_flash_timer = max(0.0, self.dodge_flash_timer - dt)
+        self.parry_timer = max(0.0, self.parry_timer - dt)
+        self.parry_cooldown = max(0.0, self.parry_cooldown - dt)
+        self.riposte_timer = max(0.0, self.riposte_timer - dt)
+        self.screen_shake_timer = max(0.0, self.screen_shake_timer - dt)
         self.energy = min(self.max_energy, self.energy + 7.0 * dt)
         self.cooking_cooldown = max(0.0, self.cooking_cooldown - dt)
         self.player_hit_flash = max(0.0, self.player_hit_flash - dt)
+        self.combat_popups = [pop for pop in self.combat_popups if pop.update(dt)]
+        for ghost in self.dodge_afterimages:
+            ghost["life"] -= dt
+        self.dodge_afterimages = [g for g in self.dodge_afterimages if g["life"] > 0]
+        if self.hit_stop_timer > 0 and not self.is_online():
+            self.hit_stop_timer = max(0.0, self.hit_stop_timer - dt)
+            self.update_world_effects(dt)
+            self.floating_texts = [ft for ft in self.floating_texts if ft.update(dt)]
+            self.toasts = [t for t in self.toasts if t.update(dt)]
+            self._update_audio(dt)
+            return
+        self.hit_stop_timer = max(0.0, self.hit_stop_timer - dt)
         self.update_world_effects(dt)
         for effect in self.dash_effects:
             effect["life"] -= dt
@@ -5177,9 +5754,67 @@ class GameSession:
 
         self._update_audio(dt)
 
+    def draw_combat_hud(self, screen, top_y=120):
+        if not self.dash_unlocked:
+            draw_text(screen, self.small_font, tr("hud.dash_locked"), (16, top_y + 1),
+                      (150, 140, 128), shadow=True)
+            parry_top = top_y + 24
+        else:
+            charge = self.dash_charge_ratio
+            early_ready = charge >= DODGE_MIN_CHARGE
+            full_ready = charge >= 1.0
+            dash_bar = pygame.Rect(14, top_y, 210, 11)
+            if self.unlock_glow_timer > 0:
+                flash = round(4 + 6 * self.unlock_glow_timer / 1.4)
+                pygame.draw.rect(screen, (225, 245, 255), dash_bar.inflate(flash, flash), 2)
+            bar_col = ((115, 246, 255) if full_ready
+                       else ((68, 200, 235) if early_ready else (62, 96, 118)))
+            pixel_bar(screen, dash_bar, charge, bar_col, (23, 29, 36), (150, 206, 218))
+            # Subtle 25% tick shows the minimum threshold for an early short dash.
+            tick_x = dash_bar.x + round(dash_bar.width * DODGE_MIN_CHARGE)
+            pygame.draw.line(screen, (225, 242, 248) if early_ready else (120, 145, 158),
+                             (tick_x, dash_bar.top + 1), (tick_x, dash_bar.bottom - 2), 1)
+            pct = round(charge * 100)
+            if full_ready:
+                dash_text = tr("hud.dash_ready")
+            elif early_ready:
+                dash_text = tr("hud.dash_early", pct=pct)
+            else:
+                dash_text = tr("hud.dash_charging", pct=pct)
+            text_col = ((110, 242, 255) if full_ready
+                        else ((162, 218, 232) if early_ready else (136, 152, 162)))
+            draw_text(screen, self.small_font, dash_text, (dash_bar.x + 2, dash_bar.bottom + 1),
+                      text_col, shadow=True)
+            parry_top = top_y + 30
+
+        parry_bar = pygame.Rect(14, parry_top, 210, 11)
+        if self.riposte_timer > 0:
+            ratio = max(0.0, min(1.0, self.riposte_timer / RIPOSTE_DURATION))
+            pixel_bar(screen, parry_bar, ratio, (255, 224, 72), (36, 26, 16), (255, 242, 165))
+            p_text = tr("hud.riposte_active", seconds=self.riposte_timer)
+            p_col = (255, 236, 115)
+        elif self.parry_timer > 0:
+            ratio = max(0.0, min(1.0, self.parry_timer / PARRY_DURATION))
+            pixel_bar(screen, parry_bar, ratio, (255, 238, 130), (36, 26, 16), (255, 248, 195))
+            p_text = tr("hud.parry_active")
+            p_col = (255, 244, 155)
+        else:
+            ratio = max(0.0, min(1.0, 1.0 - self.parry_cooldown / max(0.01, PARRY_COOLDOWN)))
+            pixel_bar(screen, parry_bar, ratio, (236, 186, 68) if ratio >= 1 else (160, 122, 58),
+                      (30, 22, 16), (205, 164, 92))
+            p_text = (tr("hud.parry_ready") if ratio >= 1
+                      else tr("hud.parry_cooldown", seconds=self.parry_cooldown))
+            p_col = (255, 220, 120) if ratio >= 1 else (188, 168, 135)
+        draw_text(screen, self.small_font, p_text, (parry_bar.x + 2, parry_bar.bottom + 1),
+                  p_col, shadow=True)
+
     def render(self, screen: pygame.Surface, logical_mouse_pos: tuple):
         if self.boss_active:
+            local_flash = self.player_hit_flash if self.player_hit_flash > 0 else self.dodge_flash_timer
+            local_flash_color = None if self.player_hit_flash > 0 else self.dodge_flash_color
+
             def draw_boss_player(target, camera):
+                draw_dodge_afterimages(target, self.dodge_afterimages, camera[0], camera[1])
                 pos = (round(self.player.x * LOCAL_TILE_SIZE - camera[0]),
                        round(self.player.y * LOCAL_TILE_SIZE - camera[1]))
                 draw_pos = (pos[0], pos[1] + 7) if (
@@ -5187,7 +5822,7 @@ class GameSession:
                 ) else pos
                 draw_player(target, draw_pos, self.moving, self.facing, None, False, 0.0,
                             self.atlas, self.character_sheet, self.player_animation,
-                            self.sailboat_hull, 0.0, True, self.player_hit_flash)
+                            self.sailboat_hull, 0.0, True, local_flash, local_flash_color)
 
             def draw_boss_effects(target, camera):
                 pos = (round(self.player.x * LOCAL_TILE_SIZE - camera[0]),
@@ -5195,7 +5830,12 @@ class GameSession:
                 draw_pos = (pos[0], pos[1] + 7) if (
                     self.combat.attacking and self.combat.attack_kind == "crouch"
                 ) else pos
-                draw_sword_attack(target, draw_pos, self.facing, self.combat)
+                draw_parry_shield(target, draw_pos, self.facing, self.parry_timer,
+                                  self.riposte_timer, self.game_time)
+                draw_sword_attack(target, draw_pos, self.facing, self.combat,
+                                  riposte_active=(self.riposte_timer > 0))
+                draw_dash_effects(target, self.dash_effects, camera[0], camera[1])
+                draw_impact_particles(target, self.impact_particles, camera[0], camera[1])
 
             remote_arena_entities = []
             if self.network and self.network.connected:
@@ -5219,10 +5859,13 @@ class GameSession:
                     rhealth = pdata.get("health", 8)
                     rmax_health = max(1, pdata.get("max_health", 8))
                     rhit_flash = self.pvp_hit_flashes.get(str(pid), 0.0)
+                    rparry = bool(pdata.get("parry_active", False))
+                    rriposte = bool(pdata.get("riposte_active", False))
 
                     def _make_remote_drawer(px=rx, py=ry, mv=rmoving, fc=rfacing,
                                             anim=ranim, comb=rcombat, hp=rhealth,
-                                            mhp=rmax_health, hf=rhit_flash, rpid=pid):
+                                            mhp=rmax_health, hf=rhit_flash, rpid=pid,
+                                            rp=rparry, rr=rriposte):
                         def _draw(target, camera):
                             pos = (round(px * LOCAL_TILE_SIZE - camera[0]),
                                    round(py * LOCAL_TILE_SIZE - camera[1]))
@@ -5232,8 +5875,12 @@ class GameSession:
                             draw_player(target, draw_pos, mv, fc, (60, 100, 150), False, 0.0,
                                         self.atlas, self.character_sheet, anim,
                                         self.sailboat_hull, 0.0, True, hf)
+                            if rp or rr:
+                                draw_parry_shield(target, draw_pos, fc,
+                                                  PARRY_DURATION if rp else 0.0,
+                                                  1.0 if rr else 0.0, self.game_time)
                             if comb:
-                                draw_sword_attack(target, draw_pos, fc, comb)
+                                draw_sword_attack(target, draw_pos, fc, comb, riposte_active=rr)
                             tag = self.small_font.render(
                                 tr("hud.other_player", pid=rpid), True, (255, 255, 255)
                             )
@@ -5246,12 +5893,20 @@ class GameSession:
 
                     remote_arena_entities.append((ry, _make_remote_drawer()))
 
+            base_cam = self.treant_encounter._camera_offset(screen, None)
+            sx, sy = self.screen_shake_offset()
+            boss_cam = (base_cam[0] - sx, base_cam[1] - sy)
             self.treant_encounter.render(
-                screen, None, (self.player.y, draw_boss_player), draw_boss_effects,
+                screen, boss_cam, (self.player.y, draw_boss_player), draw_boss_effects,
                 extra_entities=remote_arena_entities,
             )
+            for pop in self.combat_popups:
+                if pop.zone == "boss_arena":
+                    pop.draw(screen, boss_cam[0], boss_cam[1], LOCAL_TILE_SIZE)
             self.hud.draw_health(screen, self.health, self.max_health)
-            draw_text(screen, self.small_font, tr("hud.boss_controls"),
+            self.draw_combat_hud(screen, top_y=92)
+            boss_controls = tr("hud.boss_controls") if self.dash_unlocked else tr("hud.boss_controls_no_dash")
+            draw_text(screen, self.small_font, boss_controls,
                       (12, GAME_HEIGHT - 26), (238, 224, 193))
             self.draw_treant_tracker(screen)
             for i, toast in enumerate(self.toasts):
@@ -5260,10 +5915,13 @@ class GameSession:
             return
 
         camera_x, camera_y = round(self.cam_x), round(self.cam_y)
+        shake_x, shake_y = self.screen_shake_offset()
         if self.combat.impact_pulse > 0 and not self.is_sailing:
             shake_strength = (self.combat.impact_pulse / .16) * (3 if self.combat.combo_step >= 3 else 2)
-            camera_x += round(math.sin(self.game_time * 173.0) * shake_strength)
-            camera_y += round(math.cos(self.game_time * 211.0) * shake_strength * .65)
+            shake_x += round(math.sin(self.game_time * 173.0) * shake_strength)
+            shake_y += round(math.cos(self.game_time * 211.0) * shake_strength * .65)
+        camera_x += shake_x
+        camera_y += shake_y
         screen.fill((32, 39, 41))
 
         if self.map_open:
@@ -5340,6 +5998,8 @@ class GameSession:
                             "health": pdata.get("health", 8),
                             "max_health": pdata.get("max_health", 8),
                             "player_id": pid,
+                            "parry_active": bool(pdata.get("parry_active", False)),
+                            "riposte_active": bool(pdata.get("riposte_active", False)),
                         })
 
             # One foot-position sort for ALL tall objects, characters, and village flags.
@@ -5455,15 +6115,36 @@ class GameSession:
                     p = obj
                     p["pos"] = tuple(round(v) for v in p["pos"])
                     draw_pos = p["pos"]
+                    if p["is_me"]:
+                        draw_dodge_afterimages(screen, self.dodge_afterimages, camera_x, camera_y)
                     if (p["is_me"] and self.combat.attacking
                             and self.combat.attack_kind == "crouch"):
                         draw_pos = (draw_pos[0], draw_pos[1] + 7)
+                    if p["is_me"]:
+                        flash_t = self.player_hit_flash if self.player_hit_flash > 0 else self.dodge_flash_timer
+                        flash_c = None if self.player_hit_flash > 0 else self.dodge_flash_color
+                    else:
+                        flash_t = self.pvp_hit_flashes.get(str(p["player_id"]), 0)
+                        flash_c = None
                     draw_player(screen, draw_pos, p["moving"], p["facing"], p["color"], p["is_sailing"],
                                 p["boat_angle"], self.atlas, self.character_sheet, p["animation"],
                                 self.sailboat_hull, p["sail_angle"], p["sail_raised"],
-                                self.player_hit_flash if p["is_me"] else self.pvp_hit_flashes.get(str(p["player_id"]), 0))
-                    if not p["is_sailing"] and p.get("combat"):
-                        draw_sword_attack(screen, draw_pos, p["facing"], p["combat"])
+                                flash_t, flash_c)
+                    if not p["is_sailing"]:
+                        if p["is_me"]:
+                            draw_parry_shield(screen, draw_pos, p["facing"], self.parry_timer,
+                                              self.riposte_timer, self.game_time)
+                            if p.get("combat"):
+                                draw_sword_attack(screen, draw_pos, p["facing"], p["combat"],
+                                                  riposte_active=(self.riposte_timer > 0))
+                        else:
+                            if p.get("parry_active") or p.get("riposte_active"):
+                                draw_parry_shield(screen, draw_pos, p["facing"],
+                                                  PARRY_DURATION if p.get("parry_active") else 0.0,
+                                                  1.0 if p.get("riposte_active") else 0.0, self.game_time)
+                            if p.get("combat"):
+                                draw_sword_attack(screen, draw_pos, p["facing"], p["combat"],
+                                                  riposte_active=bool(p.get("riposte_active")))
                     if not p["is_me"]:
                         if self.pvp_hit_flashes.get(str(p["player_id"]), 0) > 0:
                             pygame.draw.circle(screen, (255, 240, 155), p["pos"], 30, 4)
@@ -5478,6 +6159,9 @@ class GameSession:
             self.draw_sage_effects(screen, camera_x, camera_y)
             draw_impact_particles(screen, self.impact_particles, camera_x, camera_y)
             draw_execution_effect(screen, self.execution, camera_x, camera_y, self.font)
+            for pop in self.combat_popups:
+                if pop.zone == "overworld":
+                    pop.draw(screen, camera_x, camera_y, LOCAL_TILE_SIZE)
 
             for arrow in self.arrows:
                 ax = round(arrow["x"] * LOCAL_TILE_SIZE) - camera_x
@@ -5582,21 +6266,8 @@ class GameSession:
         if self.network and self.network.connected and getattr(self.network, 'pvp_supported', False):
             gear += tr("hud.pvp", kills=self.network.kills, deaths=self.network.deaths)
         draw_text(screen, self.small_font, gear, (14, 98), (245, 218, 150), shadow=True)
-        if not self.is_sailing and not self.dash_unlocked:
-            draw_text(screen, self.small_font, tr("hud.dash_locked"), (18, 121), (150, 140, 128),
-                      shadow=True)
-        elif not self.is_sailing:
-            charge = self.dash_charge_ratio
-            dash_bar = pygame.Rect(14, 120, 210, 13)
-            if self.unlock_glow_timer > 0:
-                flash = round(4 + 6 * self.unlock_glow_timer / 1.4)
-                pygame.draw.rect(screen, (225, 245, 255), dash_bar.inflate(flash, flash), 2)
-            pixel_bar(screen, dash_bar, charge, (68, 205, 235) if charge < 1 else (110, 245, 255),
-                      (23, 29, 36), (150, 206, 218))
-            dash_text = (tr("hud.dash_ready") if charge >= 1
-                         else tr("hud.dash_charging", pct=round(charge * 100)))
-            draw_text(screen, self.small_font, dash_text, (dash_bar.x + 4, dash_bar.bottom + 2),
-                      (105, 235, 255) if charge >= 1 else (174, 196, 204), shadow=True)
+        if not self.is_sailing:
+            self.draw_combat_hud(screen, top_y=120)
         if self.is_sailing:
             wx, wy = GAME_WIDTH - 72, self.map_button.bottom + 46
             pygame.draw.circle(screen, (25, 30, 36), (wx, wy), 34)
@@ -5741,7 +6412,7 @@ class GameSession:
         status_line = (tr("quest.seals_done") if progress.portal_unlocked
                        else tr("quest.keys", held=progress.keys_held, placed=placed))
         width = max(280, self.small_font.size(goal)[0] + 34, self.small_font.size(status_line)[0] + 34)
-        panel = pygame.Rect(12, 154, width, 86)
+        panel = pygame.Rect(12, 186, width, 86)
         content = pixel_window(screen, panel, TREANT_QUEST_NAME.upper(), self.small_font,
                                accent=(171, 103, 43), header=22, alpha=220)
         draw_text(screen, self.small_font, status_line,

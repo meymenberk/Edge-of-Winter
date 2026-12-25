@@ -371,8 +371,10 @@ class TreantAssets:
             self.terrain_sources = [pygame.transform.scale(tile, (24, 24))
                                     for tile in self.terrain_tiles]
         self.arm_direction_cache: dict[int, tuple[pygame.Surface, pygame.Surface]] = {}
-        self.shadow = pygame.Surface((92, 28), pygame.SRCALPHA)
-        pygame.draw.ellipse(self.shadow, (24, 11, 17, 105), self.shadow.get_rect())
+        self.shadow = pygame.Surface((134, 42), pygame.SRCALPHA)
+        pygame.draw.ellipse(self.shadow, (12, 6, 12, 135), self.shadow.get_rect())
+        pygame.draw.ellipse(self.shadow, (8, 4, 10, 215), self.shadow.get_rect().inflate(-26, -12))
+        pygame.draw.ellipse(self.shadow, (4, 2, 6, 240), self.shadow.get_rect().inflate(-58, -22))
 
     @staticmethod
     def _load_surface(path: Path) -> pygame.Surface:
@@ -1865,26 +1867,61 @@ class TreantBossEncounter:
             start = self._to_screen(origin.x, origin.y, cam)
             end = (round(start[0] + self._locked_direction.x * self.config.arm_range * ts),
                    round(start[1] + self._locked_direction.y * self.config.arm_range * ts))
+            charge = min(1.0, self.state_time / 0.72)
+            pulse = 0.5 + 0.5 * math.sin(self.total_time * 16.0)
             warning = pygame.Surface(surface.get_size(), pygame.SRCALPHA)
-            pulse = 105 + round(55 * math.sin(self.total_time * 12))
-            pygame.draw.line(warning, (255, 115, 35, pulse), start, end,
-                             max(3, round(self.config.arm_width * ts)), )
-            pygame.draw.line(warning, (255, 220, 90, 210), start, end, 2)
+            perp = pygame.Vector2(-self._locked_direction.y, self._locked_direction.x)
+            half_w = max(8.0, self.config.arm_width * ts * 0.5)
+            p0 = pygame.Vector2(start) + perp * half_w
+            p1 = pygame.Vector2(end) + perp * half_w
+            p2 = pygame.Vector2(end) - perp * half_w
+            p3 = pygame.Vector2(start) - perp * half_w
+            poly = [(round(pt.x), round(pt.y)) for pt in (p0, p1, p2, p3)]
+            # Dark contrast backing + glowing crimson fill make the lane pop on orange terrain.
+            pygame.draw.polygon(warning, (28, 8, 12, 130), poly)
+            pygame.draw.polygon(warning, (235, 42, 32, round(70 + 70 * charge + 35 * pulse)), poly)
+            border_col = (255, 224, 96, 235) if charge > 0.72 else (255, 76, 42, 220)
+            pygame.draw.polygon(warning, border_col, poly, 3)
+            pygame.draw.line(warning, (255, 238, 150, 220), start, end, 2)
+            # Ground danger ring beneath Platanus telegraphing the imminent lash.
+            bx, by = self._to_screen(self.boss_x, self.boss_y, cam)
+            ring_rx = round(56 + 16 * (1.0 - charge))
+            ring_ry = round(24 + 7 * (1.0 - charge))
+            ring_rect = pygame.Rect(bx - ring_rx, by - 6 - ring_ry, ring_rx * 2, ring_ry * 2)
+            pygame.draw.ellipse(warning, (255, 68, 38, round(150 + 80 * pulse)), ring_rect, 3)
             surface.blit(warning, (0, 0))
         if self.state in (BossState.JUMP_WINDUP, BossState.JUMP_ASCEND, BossState.JUMP_DESCEND):
             center = self._to_screen(*self._jump_center, cam)
             rx = round(self.config.earthquake_radius * ts)
             ry = max(12, round(rx * .52))
             box = pygame.Rect(center[0] - rx, center[1] - ry, rx * 2, ry * 2)
-            color = (255, 107, 34) if int(self.total_time * 8) % 2 else (255, 193, 65)
-            pygame.draw.ellipse(surface, color, box, 4)
+            pulse = 0.5 + 0.5 * math.sin(self.total_time * 16.0)
+            if self.state == BossState.JUMP_WINDUP:
+                fill_frac = min(1.0, self.state_time / 0.82) * 0.45
+            elif self.state == BossState.JUMP_ASCEND:
+                fill_frac = 0.45 + min(1.0, self.state_time / 0.48) * 0.30
+            else:
+                fill_frac = 0.75 + min(1.0, self.state_time / 0.40) * 0.25
+            ring_surf = pygame.Surface((rx * 2 + 16, ry * 2 + 16), pygame.SRCALPHA)
+            local_box = pygame.Rect(8, 8, rx * 2, ry * 2)
+            pygame.draw.ellipse(ring_surf, (26, 8, 12, 110), local_box)
+            pygame.draw.ellipse(ring_surf, (230, 38, 28, round(65 + 55 * fill_frac + 30 * pulse)), local_box)
+            irx = max(4, round(rx * fill_frac))
+            iry = max(2, round(ry * fill_frac))
+            inner_box = pygame.Rect(8 + rx - irx, 8 + ry - iry, irx * 2, iry * 2)
+            pygame.draw.ellipse(ring_surf, (255, 196, 68, round(95 + 75 * fill_frac)), inner_box, 3)
+            pygame.draw.ellipse(ring_surf, (30, 10, 12, 230), local_box.inflate(4, 4), 3)
+            rim_col = (255, 224, 96, 245) if int(self.total_time * 10) % 2 else (255, 62, 34, 245)
+            pygame.draw.ellipse(ring_surf, rim_col, local_box, 4)
+            surface.blit(ring_surf, (box.x - 8, box.y - 8))
         if self.state == BossState.EARTHQUAKE:
             center = self._to_screen(*self._jump_center, cam)
             radius = round(self.config.earthquake_radius * ts * self.shockwave_progress)
             ellipse = pygame.Rect(center[0] - radius, center[1] - radius // 2,
                                   radius * 2, max(2, radius))
-            pygame.draw.ellipse(surface, (255, 170, 50), ellipse, 7)
-            pygame.draw.ellipse(surface, (97, 47, 29), ellipse.inflate(-14, -7), 3)
+            pygame.draw.ellipse(surface, (42, 16, 16), ellipse.inflate(6, 4), 4)
+            pygame.draw.ellipse(surface, (255, 92, 36), ellipse, 7)
+            pygame.draw.ellipse(surface, (255, 224, 102), ellipse.inflate(-8, -4), 3)
         if self.state in (BossState.EARTHQUAKE, BossState.EARTHQUAKE_RECOVERY):
             center = pygame.Vector2(self._to_screen(*self._jump_center, cam))
             # Eight deterministic cracks keep the impact readable without touching
@@ -1986,7 +2023,26 @@ class TreantBossEncounter:
             mask = pygame.mask.from_surface(flash)
             flash.blit(mask.to_surface(setcolor=(255, 96, 54, 185), unsetcolor=(0, 0, 0, 0)), (0, 0))
             frame = flash
-        surface.blit(frame, frame.get_rect(midbottom=(bx, by - jump_px)))
+        dest = frame.get_rect(midbottom=(bx, by - jump_px))
+        # High-contrast dark rim separates Platanus from the autumn floor; during
+        # windups/slams, switch to a pulsing ember/crimson danger outline.
+        danger_state = self.state in (
+            BossState.ARM_WINDUP, BossState.ARM_EXTEND,
+            BossState.JUMP_WINDUP, BossState.JUMP_ASCEND,
+            BossState.JUMP_DESCEND, BossState.EARTHQUAKE,
+        )
+        mask = pygame.mask.from_surface(frame, 36)
+        if danger_state:
+            pulse = 0.5 + 0.5 * math.sin(self.total_time * 18.0)
+            outline_col = (255, round(68 + 122 * pulse), round(34 + 38 * pulse), 225)
+            glow_surf = mask.to_surface(setcolor=outline_col, unsetcolor=(0, 0, 0, 0))
+            for ox, oy in ((-2, 0), (2, 0), (0, -2), (0, 2), (-2, -2), (2, -2), (-2, 2), (2, 2)):
+                surface.blit(glow_surf, dest.move(ox, oy))
+        else:
+            rim_surf = mask.to_surface(setcolor=(18, 10, 14, 185), unsetcolor=(0, 0, 0, 0))
+            for ox, oy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                surface.blit(rim_surf, dest.move(ox, oy))
+        surface.blit(frame, dest)
         if arm_in_front:
             self._draw_arm_extension(surface, cam)
         if self.config.debug_hitboxes:
