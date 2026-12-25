@@ -537,6 +537,8 @@ class WorldMapUI:
             with network.lock:
                 players = [dict(p) for p in network.other_players.values()]
             for data in players:
+                if data.get("zone", "overworld") != "overworld" or data.get("boss_active", False):
+                    continue
                 if not source.collidepoint(data["x"], data["y"]):
                     continue
                 pos = project(data["x"], data["y"])

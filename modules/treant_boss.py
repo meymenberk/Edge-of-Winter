@@ -1169,7 +1169,9 @@ class TreantBossEncounter:
 
     def _detect_player_defeat(self, players: Sequence[BossPlayerState]) -> None:
         for player in players:
-            if player.health <= 0 and player.player_id not in self._defeated_players:
+            if player.health > 0:
+                self._defeated_players.discard(player.player_id)
+            elif player.player_id not in self._defeated_players:
                 self._defeated_players.add(player.player_id)
                 self._emit(PLAYER_DEFEATED, player_id=player.player_id)
 
@@ -1345,7 +1347,8 @@ class TreantBossEncounter:
         elif self.state == BossState.ARM_WINDUP:
             # Track early, lock at 0.34 s, then leave a readable fixed warning.
             if self.state_time < .34:
-                vec = pygame.Vector2(target.x - self.boss_x, target.y - self.boss_y)
+                aim = next((p for p in players if p.player_id == self._target_id), target)
+                vec = pygame.Vector2(aim.x - self.boss_x, aim.y - self.boss_y)
                 if vec.length_squared() > .001: self._locked_direction = vec.normalize()
             if self.state_time >= .72:
                 self._enter_state(BossState.ARM_EXTEND)
@@ -1371,7 +1374,8 @@ class TreantBossEncounter:
             # The landing mark follows the target briefly, then locks so the
             # flashing ring gives over a second of warning before impact.
             if self.state_time < .5:
-                self._jump_center.update(self._leap_target(target))
+                aim = next((p for p in players if p.player_id == self._target_id), target)
+                self._jump_center.update(self._leap_target(aim))
             if self.state_time >= .82:
                 self._enter_state(BossState.JUMP_ASCEND)
         elif self.state == BossState.JUMP_ASCEND:
@@ -1634,19 +1638,22 @@ class TreantBossEncounter:
 
     def render(self, surface: pygame.Surface, camera: Any = None,
                external_entity: Optional[tuple[float, Any]] = None,
-               external_effects: Optional[Any] = None) -> None:
-        """Draw into a host surface, optionally depth-sorting a host-owned player.
+               external_effects: Optional[Any] = None,
+               extra_entities: Optional[Sequence[tuple[float, Any]]] = None) -> None:
+        """Draw into a host surface, optionally depth-sorting host-owned players.
 
         The optional callbacks keep player movement, health and combat owned by the
-        main game while allowing the arena's foreground gate to occlude the player
-        correctly.  Existing two-argument integrations remain fully compatible.
+        main game while allowing the arena's foreground gate and boss to occlude
+        players correctly.  Existing two- through four-argument integrations remain
+        fully compatible.
         """
-        self._render_scene(surface, camera, external_entity, external_effects)
+        self._render_scene(surface, camera, external_entity, external_effects, extra_entities)
 
     def _render_scene(self, surface: pygame.Surface, camera: Any = None,
                       external_entity: Optional[tuple[float, Any]] = None,
-                      external_effects: Optional[Any] = None) -> None:
-        """Internal layered renderer; the demo injects its real player here."""
+                      external_effects: Optional[Any] = None,
+                      extra_entities: Optional[Sequence[tuple[float, Any]]] = None) -> None:
+        """Internal layered renderer; hosts inject local and remote arena players here."""
         cam = self._camera_offset(surface, camera)
         shake_x = shake_y = 0
         if self.camera_shake > 0:
@@ -1664,7 +1671,7 @@ class TreantBossEncounter:
         self._draw_arrival(surface, draw_cam)
         self._draw_telegraphs(surface, draw_cam)
         self._draw_depth_sorted_entities(surface, draw_cam, external_entity,
-                                         external_effects)
+                                         external_effects, extra_entities)
         self._draw_particles(surface, draw_cam)
         # An effects-only integration has no entity depth to attach to. Keep that
         # uncommon private-call behavior, while the normal player adapter renders
@@ -1677,7 +1684,7 @@ class TreantBossEncounter:
             self._draw_result_overlay(surface)
         if TREANT_RENDER_DEBUG:
             self._capture_render_debug_stages(
-                surface, draw_cam, external_entity, external_effects
+                surface, draw_cam, external_entity, external_effects, extra_entities
             )
 
     def _prop_entries(self) -> list[tuple[float, str, float, float]]:
@@ -1725,6 +1732,7 @@ class TreantBossEncounter:
     def _capture_render_debug_stages(
         self, final_surface: pygame.Surface, cam: tuple[float, float],
         external_entity: Optional[tuple[float, Any]], external_effects: Optional[Any],
+        extra_entities: Optional[Sequence[tuple[float, Any]]] = None,
     ) -> None:
         """Save bounded, opt-in render stages from the real display pipeline."""
         frame_number = self._render_debug_frame
@@ -1755,6 +1763,8 @@ class TreantBossEncounter:
         player_layer = pygame.Surface(final_surface.get_size(), pygame.SRCALPHA)
         if external_entity is not None:
             external_entity[1](player_layer, cam)
+        for _, drawer in (extra_entities or ()):
+            drawer(player_layer, cam)
         player = terrain.copy()
         player.blit(player_layer, (0, 0))
 
@@ -1804,7 +1814,8 @@ class TreantBossEncounter:
     def _draw_depth_sorted_entities(self, surface: pygame.Surface,
                                     cam: tuple[float, float],
                                     external_entity: Optional[tuple[float, Any]],
-                                    external_effects: Optional[Any] = None) -> None:
+                                    external_effects: Optional[Any] = None,
+                                    extra_entities: Optional[Sequence[tuple[float, Any]]] = None) -> None:
         # The entrance is one alpha-preserving sprite at its physical foot depth.
         # Drawing a complete back copy plus a rectangularly erased front copy
         # double-composited antialiased pixels and made occlusion depend on an
@@ -1817,6 +1828,9 @@ class TreantBossEncounter:
         entries.append((self.boss_y, "boss", None))
         if external_entity is not None:
             entries.append((float(external_entity[0]), "external", external_entity[1]))
+        if extra_entities:
+            for depth, drawer in extra_entities:
+                entries.append((float(depth), "extra_external", drawer))
         for _, kind, value in sorted(entries, key=lambda entry: entry[0]):
             if kind == "boss":
                 self._draw_boss(surface, cam)
@@ -1824,6 +1838,8 @@ class TreantBossEncounter:
                 value(surface, cam)
                 if external_effects is not None:
                     external_effects(surface, cam)
+            elif kind == "extra_external":
+                value(surface, cam)
             else:
                 name, x, y = value
                 sprite = self.assets.props[name]

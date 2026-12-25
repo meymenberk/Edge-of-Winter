@@ -44,7 +44,9 @@ class NetworkClient:
         self.health = 8
         self.max_health = 8
         self.combat_revision = 0
+        self.damage_revision = 0
         self.combat_xp = 0
+        self.in_game = False
         self.authoritative_position = None
         self.kills = 0
         self.deaths = 0
@@ -66,6 +68,7 @@ class NetworkClient:
         self.next_entity_sequence = 1
         self.treant_progress_supported = False
         self.treant_boss_authority = False
+        self.shared_treant_boss = False
         self.treant_progress = {}
         self.pending_treant_actions = {}
         self.next_progress_sequence = 1
@@ -123,7 +126,9 @@ class NetworkClient:
                 self.health = hello.get('health', 8)
                 self.max_health = hello.get('max_health', 8)
                 self.combat_revision = hello.get('combat_revision', 0)
+                self.damage_revision = hello.get('damage_revision', 0)
                 self.combat_xp = hello.get('combat_xp', 0)
+                self.in_game = False
                 self.authoritative_position = None
                 self.kills = hello.get('kills', 0)
                 self.deaths = hello.get('deaths', 0)
@@ -146,6 +151,7 @@ class NetworkClient:
                 self.pickup_events = []
                 self.treant_progress_supported = bool(hello.get('treant_progress', False))
                 self.treant_boss_authority = bool(hello.get('treant_boss_authority', False))
+                self.shared_treant_boss = bool(hello.get('shared_treant_boss', False))
                 self.treant_progress = dict(hello.get('treant', {}))
                 sock.setblocking(False)
             print(f'[NET] Connected: player {self.id}, seed {self.seed}, resource sync={self.resource_sync}')
@@ -292,38 +298,87 @@ class NetworkClient:
             self.pending_pickups[str(drop_id)] = sequence
         return True
 
+    def set_in_game(self, in_game, x=0.0, y=0.0, facing='down', zone='overworld'):
+        with self.lock:
+            self.in_game = bool(in_game)
+            if not self.connected or not self.client:
+                return
+            if not self.in_game:
+                payload = dict(
+                    x=x, y=y, facing=facing, moving=False, sailing=False,
+                    boat_angle=0.0, sail_angle=0.0, sail_raised=True,
+                    attack_kind=None, attack_timer=0.0, combo_step=0,
+                    spawn_confirmed=False, respawn=False,
+                    in_game=False, zone=str(zone),
+                )
+                if self.resource_sync:
+                    payload.update(
+                        protocol=2, world_version=WORLD_VERSION,
+                        enemy_authority=self.enemy_authority,
+                        harvests=[], captures=[], pvp_attacks=[],
+                        entity_attacks=[], pickups=[], treant_actions=[],
+                        trade_actions=[],
+                    )
+                self.outgoing += (json.dumps(payload) + '\n').encode('utf-8')
+                self._flush_outgoing_locked()
+
+    def _flush_outgoing_locked(self):
+        if not self.connected or not self.client or not self.outgoing:
+            return
+        try:
+            sent = self.client.send(self.outgoing)
+            self.outgoing = self.outgoing[sent:]
+        except BlockingIOError:
+            pass
+        except OSError:
+            self.disconnect()
+
+    def flush_outgoing(self):
+        with self.lock:
+            self._flush_outgoing_locked()
+
     def send_and_receive(self, x, y, facing, moving, sailing, boat_angle=0.0,
                          sail_angle=0.0, sail_raised=True, attack_kind=None,
-                         attack_timer=0.0, combo_step=0):
+                         attack_timer=0.0, combo_step=0, in_game=None, zone=None):
         with self.lock:
             if not self.connected or not self.client:
                 return
-            if not self.spawn_confirmed and self.spawn:
+            if in_game is not None:
+                self.in_game = bool(in_game)
+            if not self.spawn_confirmed and self.spawn and zone != 'boss_arena':
                 x, y = self.spawn
                 moving, sailing = False, False
-            payload = dict(x=x, y=y, facing=facing, moving=moving, sailing=sailing,
+            payload = dict(x=x, y=y, facing=facing,
+                           moving=(moving if self.in_game else False),
+                           sailing=sailing,
                            boat_angle=boat_angle, sail_angle=sail_angle, sail_raised=bool(sail_raised),
-                           attack_kind=attack_kind, attack_timer=attack_timer,
-                           combo_step=combo_step,
-                           spawn_confirmed=True,
-                           respawn=self.pending_respawn)
+                           attack_kind=(attack_kind if self.in_game else None),
+                           attack_timer=(attack_timer if self.in_game else 0.0),
+                           combo_step=(combo_step if self.in_game else 0),
+                           in_game=self.in_game,
+                           spawn_confirmed=self.in_game,
+                           respawn=(self.pending_respawn if self.in_game else False))
+            if zone is not None:
+                payload['zone'] = str(zone)
             if self.resource_sync:
-                actions = list(self.pending_trade_actions)
-                self.pending_trade_actions.clear()
+                active = self.in_game and self.spawn_confirmed
+                actions = list(self.pending_trade_actions) if self.in_game else []
+                if self.in_game:
+                    self.pending_trade_actions.clear()
                 payload.update(protocol=2, world_version=WORLD_VERSION,
                                enemy_authority=self.enemy_authority,
                                harvests=([{'id': uid, 'seq': seq} for uid, seq in self.pending_harvests.items()]
-                                         if self.spawn_confirmed else []),
+                                         if active else []),
                                captures=([{'island_index': idx, 'seq': seq} for idx, seq in self.pending_captures.items()]
-                                         if self.spawn_confirmed else []),
+                                         if active else []),
                                pvp_attacks=(list(self.pending_pvp_attacks.values())
-                                            if self.spawn_confirmed else []),
+                                            if active else []),
                                entity_attacks=(list(self.pending_entity_attacks.values())
-                                               if self.spawn_confirmed else []),
+                                               if active else []),
                                pickups=([{'id': uid, 'seq': seq} for uid, seq in self.pending_pickups.items()]
-                                        if self.spawn_confirmed else []),
+                                        if active else []),
                                treant_actions=(list(self.pending_treant_actions.values())
-                                                if self.spawn_confirmed else []),
+                                                if active else []),
                                trade_actions=actions)
             # Finish a partial packet before scheduling the next position snapshot.
             if not self.outgoing:
@@ -338,7 +393,7 @@ class NetworkClient:
                 return
             urgent_reply = (not self.outgoing and
                             bool(self.pending_pvp_attacks or self.pending_entity_attacks
-                                 or self.pending_pickups))
+                                 or self.pending_pickups or self.pending_treant_actions))
             if urgent_reply and hasattr(self.client, 'settimeout'):
                 self.client.settimeout(.012)
             try:
@@ -429,6 +484,8 @@ class NetworkClient:
                                 self.health = response.get('health', self.health)
                                 self.max_health = response.get('max_health', self.max_health)
                                 self.combat_revision = response.get('combat_revision', self.combat_revision)
+                                if 'damage_revision' in response:
+                                    self.damage_revision = response.get('damage_revision', self.damage_revision)
                                 self.combat_xp = response.get('combat_xp', self.combat_xp)
                                 raw_position = response.get('authoritative_position')
                                 if isinstance(raw_position, list) and len(raw_position) == 2:
@@ -478,6 +535,7 @@ class NetworkClient:
             self.last_damage_source = None
             self.treant_progress_supported = False
             self.treant_boss_authority = False
+            self.shared_treant_boss = False
             self.treant_progress = {}
             self.island_owners = {}
             self.winner = None
@@ -485,6 +543,8 @@ class NetworkClient:
             self.spawn_island = None
             self.spawn_confirmed = False
             self.pending_respawn = False
+            self.in_game = False
+            self.damage_revision = 0
 
     def close(self):
         self.disconnect()

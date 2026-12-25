@@ -2511,7 +2511,9 @@ class GameSession:
         self.resource_revision = 0
         self.spawn_revision = getattr(network, 'spawn_revision', 0) if network else 0
         self.network_combat_revision = getattr(network, 'combat_revision', 0) if network else 0
+        self.network_damage_revision = getattr(network, 'damage_revision', 0) if network else 0
         self.network_deaths = getattr(network, 'deaths', 0) if network else 0
+        self.in_game = False
         self.entity_attack_sequence = 0
         self.current_swing_id = None
         self.next_arrow_id = 1
@@ -2529,6 +2531,7 @@ class GameSession:
             self.sync_authoritative_animals()
             self.sync_authoritative_enemies()
             self.sync_authoritative_naval()
+            self.sync_treant_network_progress(initial=True)
 
     def layout_view(self):
         """Anchor view-dependent UI to the current logical view size.
@@ -3040,6 +3043,16 @@ class GameSession:
 
     def is_online(self):
         return bool(self.network and self.network.connected)
+
+    def set_in_game(self, active):
+        self.in_game = bool(active)
+        if self.network and self.network.connected:
+            zone = "boss_arena" if self.boss_active else "overworld"
+            self.network.set_in_game(
+                self.in_game, self.player.x, self.player.y, self.facing, zone=zone
+            )
+        if self.in_game:
+            self.net_timer = 0.05
 
     def is_simulation_paused(self):
         return self.paused and not self.is_online()
@@ -3595,6 +3608,8 @@ class GameSession:
             return
         self.damage_cooldown = max(0.0, self.damage_cooldown - dt)
         self.player_hit_flash = max(0.0, self.player_hit_flash - dt)
+        self.pvp_hit_flashes = {pid: life - dt for pid, life in self.pvp_hit_flashes.items()
+                                if life - dt > 0}
         if self.boss_completion_pending:
             # Keep the encounter on the existing window long enough for its result
             # overlay and terminal particles to be visible before restoring the
@@ -3606,6 +3621,21 @@ class GameSession:
             self.update_characters(dt, 0.0)
             if self.boss_completion_timer <= 0:
                 self.leave_treant_boss(self.boss_completion_result)
+            return
+        if online_authority and self.treant_encounter.get_result() != EncounterResult.IN_PROGRESS:
+            # Server outcome is decided; keep pumping replica + network until return.
+            self.treant_encounter.update_replica(dt)
+            self.moving = False
+            self.net_timer += dt
+            if self.net_timer >= .05:
+                self.network.send_and_receive(
+                    self.player.x, self.player.y, self.facing, False, False,
+                    self.boat_angle, self.sail_angle, self.sail_raised, None, 0.0, 0,
+                    in_game=self.in_game, zone="boss_arena",
+                )
+                self.net_timer = 0.0
+                self.sync_treant_network_progress()
+            self.update_characters(dt, 0.0)
             return
         old = (self.player.x, self.player.y)
         keys = pygame.key.get_pressed()
@@ -3666,6 +3696,8 @@ class GameSession:
 
         if online_authority:
             self.treant_encounter.update_replica(dt)
+            dx, dy = self.player.x - old[0], self.player.y - old[1]
+            self.moving = abs(dx) + abs(dy) > .0001
             self.net_timer += dt
             if self.net_timer >= .05:
                 attack_kind = self.combat.attack_kind if self.combat.attacking else None
@@ -3675,11 +3707,10 @@ class GameSession:
                     self.player.x, self.player.y, self.facing, self.moving, False,
                     self.boat_angle, self.sail_angle, self.sail_raised, attack_kind,
                     min(1.0, attack_progress), self.combat.combo_step,
+                    in_game=self.in_game, zone="boss_arena",
                 )
                 self.net_timer = 0.0
                 self.sync_treant_network_progress()
-            dx, dy = self.player.x - old[0], self.player.y - old[1]
-            self.moving = abs(dx) + abs(dy) > .0001
             self.previous_pos = tuple(self.player)
             self.update_characters(dt, math.hypot(dx, dy) / max(dt, 1e-6))
             return
@@ -3718,17 +3749,52 @@ class GameSession:
             self.boss_completion_result = completion
             self.boss_completion_timer = 1.8 if completion == EncounterResult.VICTORY else 1.0
 
-    def sync_treant_network_progress(self):
-        """Apply only server-confirmed online rescue and portal progression."""
+    def sync_treant_network_progress(self, initial=False):
+        """Apply server-confirmed world-shared keys, portal, and boss arena state."""
         if not (self.network and self.network.connected
                 and getattr(self.network, 'treant_progress_supported', False)):
             return
-        state = getattr(self.network, 'treant_progress', {}) or {}
+        with self.network.lock:
+            state = dict(getattr(self.network, 'treant_progress', {}) or {})
+        if not state:
+            return
         server_ids = [int(value) for value in state.get('rescued_villages', ())]
+        server_unlocked = bool(state.get('portal_unlocked', False))
+        server_defeated = bool(state.get('boss_defeated', False))
+
+        if initial:
+            for village_id in server_ids:
+                self.treant_progress.record_village_rescue(village_id)
+            if server_unlocked:
+                self.treant_progress.portal_unlocked = True
+                self.treant_progress.keys_held = 0
+                self.inventory["Kadim Anahtar"] = 0
+            else:
+                server_keys = max(0, min(3, int(state.get('ancient_keys', self.treant_progress.keys_held))))
+                self.treant_progress.keys_held = server_keys
+                self.inventory["Kadim Anahtar"] = server_keys
+            if server_defeated:
+                self.treant_progress.complete_boss()
+            return
+
+        new_steps = []
         for village_id in server_ids:
             if village_id not in self.treant_progress.rescued_village_ids:
-                self.award_ancient_key(village_id)
-        server_unlocked = bool(state.get('portal_unlocked', False))
+                step = self.treant_progress.record_village_rescue(village_id)
+                if step is not None:
+                    new_steps.append(step)
+        if new_steps and not server_unlocked and not server_defeated:
+            self.inventory["Kadim Anahtar"] = self.treant_progress.keys_held
+            self.add_toast(tr("toast.key_found", held=self.treant_progress.keys_held),
+                           color=(255, 208, 82))
+            busy = (self.boss_active or self.paused or self.dialogue.active
+                    or self.fishing.active or self.grain_game.active
+                    or self.stone_game.active or self.wood_game.active
+                    or self.cooking_open)
+            if not busy:
+                speaker, pages = TREANT_STORY[max(new_steps)]
+                self.dialogue.open(speaker, pages)
+
         if server_unlocked and not self.treant_progress.portal_unlocked:
             self.treant_progress.portal_unlocked = True
             self.treant_progress.keys_held = 0
@@ -3740,10 +3806,11 @@ class GameSession:
             self.treant_progress.keys_held = server_keys
             self.inventory["Kadim Anahtar"] = server_keys
 
-        server_boss_active = bool(state.get('boss_active', False))
+        server_boss_active = bool(state.get('boss_active', False)) or state.get('zone') == 'boss_arena'
         boss_snapshot = state.get('boss')
         if server_boss_active:
-            if not self.boss_active:
+            entered_arena = not self.boss_active
+            if entered_arena:
                 self.boss_return_position = tuple(self.world.boss_return or self.player)
                 spawn = self.treant_encounter.start(self.boss_player_state())
                 self.player.update(spawn)
@@ -3761,16 +3828,26 @@ class GameSession:
                 self.dialogue.active = False
             if isinstance(boss_snapshot, dict):
                 self.treant_encounter.apply_state_snapshot(boss_snapshot)
+            server_damage_rev = int(state.get(
+                'damage_revision',
+                getattr(self.network, 'damage_revision', self.network_damage_revision),
+            ))
+            damaged_or_knocked = server_damage_rev > self.network_damage_revision
+            self.network_damage_revision = max(self.network_damage_revision, server_damage_rev)
             position = state.get('player_position')
             if isinstance(position, (list, tuple)) and len(position) == 2:
-                self.player.update(float(position[0]), float(position[1]))
-                self.previous_pos = tuple(self.player)
+                sx, sy = float(position[0]), float(position[1])
+                desync = math.hypot(sx - self.player.x, sy - self.player.y)
+                if entered_arena or damaged_or_knocked or desync > 2.5:
+                    self.player.update(sx, sy)
+                    self.previous_pos = tuple(self.player)
             server_health = max(0, min(self.max_health, float(state.get('health', self.health))))
             if server_health < self.health:
                 self.player_hit_flash = .18
                 self.damage_cooldown = max(self.damage_cooldown, .42)
             self.health = server_health
             self.combat_xp = max(self.combat_xp, int(getattr(self.network, 'combat_xp', self.combat_xp)))
+            self.network_combat_revision = getattr(self.network, 'combat_revision', self.network_combat_revision)
             return
 
         if (self.boss_active and self.network and self.network.connected
@@ -3782,8 +3859,13 @@ class GameSession:
                 result = EncounterResult.DEFEAT
             if result == EncounterResult.IN_PROGRESS:
                 result = EncounterResult.DEFEAT
-            self.leave_treant_boss(result)
-        elif bool(state.get('boss_defeated', False)) and not self.treant_progress.boss_defeated:
+            self.network_combat_revision = getattr(self.network, 'combat_revision', self.network_combat_revision)
+            self.network_damage_revision = max(
+                self.network_damage_revision,
+                int(state.get('damage_revision', getattr(self.network, 'damage_revision', 0))),
+            )
+            self.leave_treant_boss(result, state.get('boss_exit_reason'))
+        elif server_defeated and not self.treant_progress.boss_defeated:
             first = self.treant_progress.complete_boss()
             if first:
                 self.achievement_popup = (TREANT_ACHIEVEMENT_NAME, TREANT_ACHIEVEMENT_DESCRIPTION)
@@ -3986,6 +4068,7 @@ class GameSession:
             target_key = f"player:{pid}"
             if (target_key in self.combat.hit_targets or data.get("sailing", False)
                     or data.get("boss_active", False)
+                    or data.get("zone", "overworld") != "overworld"
                     or not (hit_x <= data.get("x", -999) <= hit_x + hit_w
                             and hit_y <= data.get("y", -999) <= hit_y + hit_h)):
                 continue
@@ -4040,6 +4123,7 @@ class GameSession:
         hit_radius = .9 if self.is_sailing else .58
         for pid, data in players.items():
             if (data.get("boss_active", False)
+                    or data.get("zone", "overworld") != "overworld"
                     or bool(data.get("sailing", False)) != bool(self.is_sailing)):
                 continue
             if math.hypot(arrow["x"] - data.get("x", -999), arrow["y"] - data.get("y", -999)) < hit_radius:
@@ -4287,7 +4371,8 @@ class GameSession:
     def handle_event(self, event, logical_pos) -> str:
         if self.boss_active:
             self.treant_encounter.handle_event(event)
-            if self.boss_completion_pending:
+            if (self.boss_completion_pending
+                    or (self.boss_online and self.treant_encounter.get_result() != EncounterResult.IN_PROGRESS)):
                 # The outcome is already authoritative. Do not let a late Escape
                 # turn the visible victory/defeat transition into a different result.
                 return None
@@ -4786,7 +4871,9 @@ class GameSession:
             animation = self.remote_animations.setdefault(pid, CharacterAnimator())
             x, y = player.get('x', 0), player.get('y', 0)
             speed = PLAYER_SPEED
-            if 0 <= x < COLS and 0 <= y < ROWS:
+            if (player.get('zone', 'overworld') == 'overworld'
+                    and not player.get('boss_active', False)
+                    and 0 <= x < COLS and 0 <= y < ROWS):
                 speed *= movement_multiplier(self.world, pygame.Vector2(x, y), False)
             animation.update(dt, player.get('moving', False) and not player.get('sailing', False),
                              player.get('facing', 'down'), speed)
@@ -4833,7 +4920,9 @@ class GameSession:
             self.network.send_and_receive(self.player.x, self.player.y, self.facing,
                                           self.moving, self.is_sailing, self.boat_angle,
                                           self.sail_angle, self.sail_raised, attack_kind,
-                                          min(1.0, attack_progress), self.combat.combo_step)
+                                          min(1.0, attack_progress), self.combat.combo_step,
+                                          in_game=self.in_game,
+                                          zone=("boss_arena" if self.boss_active else "overworld"))
             self.net_timer = 0.0
             self.sync_resources(0)
             self.sync_treant_network_progress()
@@ -4857,6 +4946,9 @@ class GameSession:
                 elif isinstance(damage_source, dict) and damage_source.get('type') in ('cannonball', 'pirate_ram'):
                     self.add_toast(tr("toast.boat_sunk"), color=(255, 100, 85))
                 self.network_deaths = self.network.deaths
+                self.network_damage_revision = max(
+                    self.network_damage_revision, getattr(self.network, 'damage_revision', 0)
+                )
                 self.player.update(self.network.spawn)
                 self.spawn_island = self.network.spawn_island
                 self.spawn_revision = self.network.spawn_revision
@@ -4876,6 +4968,9 @@ class GameSession:
                 self.health = min(self.health, self.network.health)
                 server_xp = getattr(self.network, 'combat_xp', 0)
                 self.network_combat_revision = self.network.combat_revision
+                self.network_damage_revision = max(
+                    self.network_damage_revision, getattr(self.network, 'damage_revision', 0)
+                )
                 attacker = self.network.last_hit_by
                 damage_source = getattr(self.network, 'last_damage_source', None)
                 authoritative = getattr(self.network, 'authoritative_position', None)
@@ -5057,17 +5152,73 @@ class GameSession:
             def draw_boss_player(target, camera):
                 pos = (round(self.player.x * LOCAL_TILE_SIZE - camera[0]),
                        round(self.player.y * LOCAL_TILE_SIZE - camera[1]))
-                draw_player(target, pos, self.moving, self.facing, None, False, 0.0,
+                draw_pos = (pos[0], pos[1] + 7) if (
+                    self.combat.attacking and self.combat.attack_kind == "crouch"
+                ) else pos
+                draw_player(target, draw_pos, self.moving, self.facing, None, False, 0.0,
                             self.atlas, self.character_sheet, self.player_animation,
                             self.sailboat_hull, 0.0, True, self.player_hit_flash)
 
             def draw_boss_effects(target, camera):
                 pos = (round(self.player.x * LOCAL_TILE_SIZE - camera[0]),
                        round(self.player.y * LOCAL_TILE_SIZE - camera[1]))
-                draw_sword_attack(target, pos, self.facing, self.combat)
+                draw_pos = (pos[0], pos[1] + 7) if (
+                    self.combat.attacking and self.combat.attack_kind == "crouch"
+                ) else pos
+                draw_sword_attack(target, draw_pos, self.facing, self.combat)
+
+            remote_arena_entities = []
+            if self.network and self.network.connected:
+                with self.network.lock:
+                    arena_remotes = [
+                        (pid, dict(pdata))
+                        for pid, pdata in self.network.other_players.items()
+                        if pdata.get("zone") == "boss_arena" or pdata.get("boss_active", False)
+                    ]
+                for pid, pdata in arena_remotes:
+                    if pid not in self.remote_animations:
+                        self.remote_animations[pid] = CharacterAnimator()
+                        self.remote_animations[pid].update(
+                            0, pdata.get("moving", False), pdata.get("facing", "down")
+                        )
+                    rx, ry = float(pdata.get("x", 0.0)), float(pdata.get("y", 0.0))
+                    rmoving = bool(pdata.get("moving", False))
+                    rfacing = pdata.get("facing", "down")
+                    ranim = self.remote_animations[pid]
+                    rcombat = self.remote_combats.get(pid)
+                    rhealth = pdata.get("health", 8)
+                    rmax_health = max(1, pdata.get("max_health", 8))
+                    rhit_flash = self.pvp_hit_flashes.get(str(pid), 0.0)
+
+                    def _make_remote_drawer(px=rx, py=ry, mv=rmoving, fc=rfacing,
+                                            anim=ranim, comb=rcombat, hp=rhealth,
+                                            mhp=rmax_health, hf=rhit_flash, rpid=pid):
+                        def _draw(target, camera):
+                            pos = (round(px * LOCAL_TILE_SIZE - camera[0]),
+                                   round(py * LOCAL_TILE_SIZE - camera[1]))
+                            draw_pos = (pos[0], pos[1] + 7) if (
+                                comb and comb.attacking and comb.attack_kind == "crouch"
+                            ) else pos
+                            draw_player(target, draw_pos, mv, fc, (60, 100, 150), False, 0.0,
+                                        self.atlas, self.character_sheet, anim,
+                                        self.sailboat_hull, 0.0, True, hf)
+                            if comb:
+                                draw_sword_attack(target, draw_pos, fc, comb)
+                            tag = self.small_font.render(
+                                tr("hud.other_player", pid=rpid), True, (255, 255, 255)
+                            )
+                            target.blit(tag, tag.get_rect(midbottom=(pos[0], pos[1] - 42)))
+                            hp_width = round(42 * max(0, hp) / max(1, mhp))
+                            pygame.draw.rect(target, (42, 20, 24), (pos[0] - 21, pos[1] - 63, 42, 5))
+                            pygame.draw.rect(target, (220, 65, 65),
+                                             (pos[0] - 21, pos[1] - 63, hp_width, 5))
+                        return _draw
+
+                    remote_arena_entities.append((ry, _make_remote_drawer()))
 
             self.treant_encounter.render(
-                screen, None, (self.player.y, draw_boss_player), draw_boss_effects
+                screen, None, (self.player.y, draw_boss_player), draw_boss_effects,
+                extra_entities=remote_arena_entities,
             )
             self.hud.draw_health(screen, self.health, self.max_health)
             draw_text(screen, self.small_font, tr("hud.boss_controls"),
@@ -5137,7 +5288,7 @@ class GameSession:
             if self.network and self.network.connected:
                 with self.network.lock:
                     for pid, pdata in self.network.other_players.items():
-                        if pdata.get("boss_active", False):
+                        if pdata.get("zone", "overworld") != "overworld" or pdata.get("boss_active", False):
                             continue
                         if pid not in self.remote_animations:
                             self.remote_animations[pid] = CharacterAnimator()
@@ -7045,6 +7196,7 @@ class AutumnGameApp:
             self.state = "GAME"
             self.session_started = True
             self.preloader.game_session.autosave_enabled = True
+            self.preloader.game_session.set_in_game(True)
             self.preloader.game_session.activate_audio()
             self.show_customize = False
             self.show_settings = False
@@ -7214,6 +7366,7 @@ class AutumnGameApp:
                 action = self.preloader.game_session.handle_event(event, (lx, ly))
                 if action == "MENU":
                     self.preloader.game_session.save_progress("menu")
+                    self.preloader.game_session.set_in_game(False)
                     self.preloader.game_session.deactivate_audio()
                     self.stop_hosted_server(restart_preloader=True)
                     self.state = "MENU"
@@ -7759,6 +7912,8 @@ class AutumnGameApp:
                 lx, ly = self.window_to_logical(pygame.mouse.get_pos())
                 self.preloader.game_session.update(dt, (lx, ly))
             else:
+                if self.preloader.network:
+                    self.preloader.network.flush_outgoing()
                 self.audio.update(dt)
 
             # 4. Handle events & render

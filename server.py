@@ -28,6 +28,9 @@ PORT = 5555
 WORLD_SEED = 42
 TICK_RATE = 30.0
 
+ZONE_OVERWORLD = 'overworld'
+ZONE_BOSS_ARENA = 'boss_arena'
+
 STATE_STOPPED = 'stopped'
 STATE_STARTING = 'starting'
 STATE_RUNNING = 'running'
@@ -71,7 +74,9 @@ class ResourceAuthority:
         node = self.nodes.get(uid)
         now = self.clock()
         if (node is None or self.depleted.get(uid, 0) > now or player.get('sailing', False)
+                or not player.get('in_game', False)
                 or player.get('boss_active', False)
+                or player.get('zone', ZONE_OVERWORLD) != ZONE_OVERWORLD
                 or math.hypot(player['x'] - node.x, player['y'] - node.y) >= 1.65):
             return False
         self.depleted[uid] = now + 30 + stable_random(int(node.x * 100), int(node.y * 100), 83) * 10
@@ -116,9 +121,14 @@ class GameServer:
         self.tick_rate = max(1.0, float(tick_rate))
         self._sim_stop = threading.Event()
         self._sim_thread = None
-        self.boss_encounters = {}
-        self.boss_last_update = {}
-        self.boss_completion_deadlines = {}
+        # World-shared Ancient Key / portal progression and single live Platanus instance.
+        self.shared_rescued_villages = []
+        self.shared_ancient_keys = 0
+        self.shared_portal_unlocked = False
+        self.shared_boss_defeated = False
+        self.shared_boss_encounter = None
+        self.shared_boss_last_update = time.monotonic()
+        self.shared_boss_completion_deadline = None
         self._entity_attack_handlers = {
             'animal': self._apply_animal_attack,
             'monster': self._apply_monster_attack,
@@ -184,8 +194,7 @@ class GameServer:
         self.update_animals(dt)
         self.update_monsters(dt)
         self.update_naval(dt)
-        for pid in list(self.boss_encounters):
-            self.update_treant_boss(pid)
+        self.update_shared_treant_boss(dt)
         now = time.monotonic()
         if self.world_loot:
             self.world_loot = {
@@ -239,7 +248,7 @@ class GameServer:
             return (bx, by)
         other_positions = [
             (p['x'], p['y']) for pid, p in self.players.items()
-            if pid != player_id
+            if pid != player_id and p.get('in_game', False)
         ]
         if not other_positions:
             self.spawn_cursor += 1
@@ -280,7 +289,8 @@ class GameServer:
         return [
             SimpleNamespace(x=p['x'], y=p['y'])
             for p in self.players.values()
-            if (p.get('spawn_confirmed') and not p.get('sailing')
+            if (p.get('in_game', False) and p.get('spawn_confirmed') and not p.get('sailing')
+                and p.get('zone', ZONE_OVERWORLD) == ZONE_OVERWORLD
                 and not p.get('boss_active') and p.get('health', 0) > 0)
         ]
 
@@ -305,8 +315,10 @@ class GameServer:
         now = time.monotonic()
         for enemy, target_pid in hits:
             player = self.players.get(target_pid)
-            if (player is None or not player.get('spawn_confirmed')
+            if (player is None or not player.get('in_game', False)
+                    or not player.get('spawn_confirmed')
                     or player.get('sailing') or player.get('boss_active')
+                    or player.get('zone', ZONE_OVERWORLD) != ZONE_OVERWORLD
                     or player.get('health', 0) <= 0
                     or now < player.get('invulnerable_until', 0.0)):
                 continue
@@ -334,8 +346,10 @@ class GameServer:
         now = time.monotonic()
         for pid, hit_count in events['cannon_hits'].items():
             player = self.players.get(pid)
-            if (player is None or not player.get('spawn_confirmed')
+            if (player is None or not player.get('in_game', False)
+                    or not player.get('spawn_confirmed')
                     or not player.get('sailing') or player.get('boss_active')
+                    or player.get('zone', ZONE_OVERWORLD) != ZONE_OVERWORLD
                     or player.get('health', 0) <= 0
                     or now < player.get('invulnerable_until', 0.0)):
                 continue
@@ -349,8 +363,10 @@ class GameServer:
                 self.respawn_combat_player(pid, player)
         for pid in events['ram_hits']:
             player = self.players.get(pid)
-            if (player is None or not player.get('spawn_confirmed')
+            if (player is None or not player.get('in_game', False)
+                    or not player.get('spawn_confirmed')
                     or not player.get('sailing') or player.get('boss_active')
+                    or player.get('zone', ZONE_OVERWORLD) != ZONE_OVERWORLD
                     or player.get('health', 0) <= 0
                     or now < player.get('invulnerable_until', 0.0)):
                 continue
@@ -482,7 +498,9 @@ class GameServer:
     def apply_entity_attack(self, player_id, request):
         """Extensible entity combat entrypoint supporting animals, monsters, and ships."""
         player = self.players.get(player_id)
-        if (player is None or player.get('boss_active')
+        if (player is None or not player.get('in_game', False)
+                or player.get('boss_active')
+                or player.get('zone', ZONE_OVERWORLD) != ZONE_OVERWORLD
                 or not player.get('spawn_confirmed') or player.get('health', 0) <= 0):
             return False
         target_id = str(request.get('target_id', ''))
@@ -639,7 +657,10 @@ class GameServer:
         player = self.players.get(player_id)
         drop_id = str(request.get('id'))
         drop = self.world_loot.get(drop_id)
-        if (player is None or player.get('boss_active') or drop is None or not player.get('spawn_confirmed')
+        if (player is None or not player.get('in_game', False)
+                or player.get('boss_active')
+                or player.get('zone', ZONE_OVERWORLD) != ZONE_OVERWORLD
+                or drop is None or not player.get('spawn_confirmed')
                 or math.hypot(player['x'] - drop['x'], player['y'] - drop['y']) > .95):
             return False
         self.world_loot.pop(drop_id, None)
@@ -649,9 +670,12 @@ class GameServer:
         return True
 
     def apply_village_rescue(self, player_id, island_index, require_cleared=False):
-        """Validate the existing capture event and derive non-duplicating key state."""
+        """Validate a village rescue and advance world-shared Ancient Key progress."""
         player = self.players.get(player_id)
-        if (player is None or player.get('boss_active') or not isinstance(island_index, int)
+        if (player is None or not player.get('in_game', False)
+                or player.get('boss_active')
+                or player.get('zone', ZONE_OVERWORLD) != ZONE_OVERWORLD
+                or not isinstance(island_index, int)
                 or not 0 <= island_index < len(self.world.islands)):
             return False
         island = self.world.islands[island_index]
@@ -666,15 +690,16 @@ class GameServer:
                       if q.island_index == island_index), None)
         if quest is not None:
             quest.state = 'completed'
-        rescued = player.setdefault('rescued_villages', [])
         key_eligible = (player.get('spawn_confirmed') and not player.get('sailing')
                         and island.village is not None
                         and 0 <= tx < len(self.world.owners[0])
                         and 0 <= ty < len(self.world.owners)
                         and self.world.owners[ty][tx] == island_index)
-        if key_eligible and island_index not in rescued and len(rescued) < 3:
-            rescued.append(island_index)
-            player['ancient_keys'] = min(3, player.get('ancient_keys', 0) + 1)
+        if (key_eligible and not self.shared_portal_unlocked and not self.shared_boss_defeated
+                and island_index not in self.shared_rescued_villages
+                and len(self.shared_rescued_villages) < 3):
+            self.shared_rescued_villages.append(island_index)
+            self.shared_ancient_keys = min(3, len(self.shared_rescued_villages))
         owned = sum(1 for owner in self.island_owners.values() if owner == player_id)
         if owned >= 6 and self.winner is None:
             self.winner = player_id
@@ -682,40 +707,118 @@ class GameServer:
 
     def apply_portal_unlock(self, player_id):
         player = self.players.get(player_id)
-        if player is None or not player.get('spawn_confirmed') or player.get('sailing'):
+        if (player is None or not player.get('in_game', False)
+                or not player.get('spawn_confirmed') or player.get('sailing')
+                or player.get('zone', ZONE_OVERWORLD) != ZONE_OVERWORLD
+                or player.get('boss_active')):
             return False
-        if player.get('portal_unlocked'):
+        if self.shared_portal_unlocked:
             return True
         px, py = self.world.boss_portal
-        if (player.get('ancient_keys') != 3
+        if (self.shared_ancient_keys != 3
                 or math.hypot(player['x'] - px, player['y'] - py) > 2.1):
             return False
-        player['ancient_keys'] = 0
-        player['portal_unlocked'] = True
+        self.shared_ancient_keys = 0
+        self.shared_portal_unlocked = True
         return True
 
-    def start_treant_boss(self, player_id):
-        """Start one server-owned encounter after validating portal progression."""
+    def _boss_arena_players(self):
+        return [
+            (pid, p) for pid, p in self.players.items()
+            if p.get('in_game', False) and p.get('zone') == ZONE_BOSS_ARENA
+        ]
+
+    def _arena_spawn_position(self, encounter, player_id):
+        bx, by = encounter.portal_spawn
+        offsets = (
+            (0.0, 0.0), (-0.7, 0.0), (0.7, 0.0),
+            (0.0, -0.7), (-0.7, -0.7), (0.7, -0.7),
+            (0.0, -1.4), (-0.7, -1.4), (0.7, -1.4),
+        )
+        other_positions = [
+            (p['x'], p['y']) for pid, p in self._boss_arena_players()
+            if pid != player_id
+        ]
+        valid = [
+            (bx + ox, by + oy) for ox, oy in offsets
+            if encounter.can_stand(bx + ox, by + oy, 0.18)
+        ]
+        if not valid:
+            return (bx, by)
+        if not other_positions:
+            return valid[0]
+        for candidate in valid:
+            if all(math.hypot(candidate[0] - ox, candidate[1] - oy) >= 0.55
+                   for ox, oy in other_positions):
+                return candidate
+        return max(
+            valid,
+            key=lambda pt: min(math.hypot(pt[0] - ox, pt[1] - oy) for ox, oy in other_positions),
+        )
+
+    def _reset_shared_boss_encounter(self):
+        if self.shared_boss_encounter is not None:
+            self.shared_boss_encounter.cleanup()
+        self.shared_boss_encounter = None
+        self.shared_boss_completion_deadline = None
+
+    def _return_player_from_boss(self, player_id, result, reason=None, now=None):
         player = self.players.get(player_id)
-        if (player is None or player.get('boss_active') or player.get('boss_defeated')
-                or not player.get('portal_unlocked') or player.get('sailing')
+        if player is None:
+            return
+        now = time.monotonic() if now is None else now
+        victory = result == EncounterResult.VICTORY
+        return_position = tuple(player.get('boss_return') or self.world.boss_return)
+        player.update(
+            x=return_position[0], y=return_position[1],
+            zone=ZONE_OVERWORLD, boss_active=False,
+            sailing=False, moving=False,
+            boss_result=result.value,
+            boss_exit_reason=reason,
+            last_damage_source=None,
+            health=(max(1, player.get('health', 0)) if victory
+                    else player.get('max_health', 8)),
+            invulnerable_until=now + .7,
+        )
+
+    def start_treant_boss(self, player_id):
+        """Enter (or start) the single shared Platanus encounter for this player only."""
+        player = self.players.get(player_id)
+        if (player is None or not player.get('in_game', False)
+                or player.get('zone', ZONE_OVERWORLD) != ZONE_OVERWORLD
+                or player.get('boss_active') or self.shared_boss_defeated
+                or not self.shared_portal_unlocked or player.get('sailing')
                 or not player.get('spawn_confirmed')):
             return False
         px, py = self.world.boss_portal
         if math.hypot(player['x'] - px, player['y'] - py) > 2.1:
             return False
-        encounter = TreantBossEncounter(config=TreantConfig(auto_start=True))
-        snapshot = BossPlayerState(
-            str(player_id), player['x'], player['y'], health=player.get('health', 8),
-            max_health=player.get('max_health', 8),
+        now = time.monotonic()
+        if self.shared_boss_encounter is None:
+            encounter = TreantBossEncounter(config=TreantConfig(auto_start=True))
+            snapshot = BossPlayerState(
+                str(player_id), player['x'], player['y'], health=player.get('health', 8),
+                max_health=player.get('max_health', 8),
+            )
+            spawn = encounter.start(snapshot)
+            self.shared_boss_encounter = encounter
+            self.shared_boss_last_update = now
+            self.shared_boss_completion_deadline = None
+        else:
+            encounter = self.shared_boss_encounter
+            if (self.shared_boss_completion_deadline is not None
+                    or encounter.get_result() != EncounterResult.IN_PROGRESS):
+                return False
+            spawn = self._arena_spawn_position(encounter, player_id)
+        player.update(
+            x=spawn[0], y=spawn[1], sailing=False, moving=False,
+            zone=ZONE_BOSS_ARENA, boss_active=True,
+            boss_result=EncounterResult.IN_PROGRESS.value,
+            boss_exit_reason=None,
+            boss_return=tuple(self.world.boss_return),
+            last_boss_move_at=now,
+            invulnerable_until=max(player.get('invulnerable_until', 0.0), now + .5),
         )
-        spawn = encounter.start(snapshot)
-        self.boss_encounters[player_id] = encounter
-        self.boss_last_update[player_id] = time.monotonic()
-        self.boss_completion_deadlines.pop(player_id, None)
-        player.update(x=spawn[0], y=spawn[1], sailing=False, moving=False,
-                      boss_active=True, boss_result=EncounterResult.IN_PROGRESS.value,
-                      boss_return=tuple(self.world.boss_return))
         return True
 
     @staticmethod
@@ -737,9 +840,13 @@ class GameServer:
     def apply_treant_boss_attack(self, player_id, request):
         """Derive hitbox and damage server-side; client damage/hitboxes are ignored."""
         player = self.players.get(player_id)
-        encounter = self.boss_encounters.get(player_id)
+        encounter = self.shared_boss_encounter
         kind = request.get('kind')
-        if (player is None or encounter is None or not player.get('boss_active')
+        if (player is None or encounter is None
+                or not player.get('in_game', False)
+                or player.get('zone') != ZONE_BOSS_ARENA or not player.get('boss_active')
+                or player.get('health', 0) <= 0
+                or self.shared_boss_completion_deadline is not None
                 or kind not in ('normal', 'crouch', 'dash')
                 or encounter.get_result() != EncounterResult.IN_PROGRESS):
             return False
@@ -773,33 +880,79 @@ class GameServer:
 
     def retreat_treant_boss(self, player_id):
         player = self.players.get(player_id)
-        encounter = self.boss_encounters.get(player_id)
-        if player is None or encounter is None or not player.get('boss_active'):
+        if (player is None or player.get('zone') != ZONE_BOSS_ARENA
+                or not player.get('boss_active')):
             return False
-        encounter.forfeit()
+        if self.shared_boss_completion_deadline is not None:
+            return False
+        self._return_player_from_boss(player_id, EncounterResult.DEFEAT, reason='retreat')
+        if not self._boss_arena_players():
+            self._reset_shared_boss_encounter()
         return True
 
-    def update_treant_boss(self, player_id):
-        player = self.players.get(player_id)
-        encounter = self.boss_encounters.get(player_id)
-        if player is None or encounter is None or not player.get('boss_active'):
+    def update_shared_treant_boss(self, dt=None):
+        encounter = self.shared_boss_encounter
+        if encounter is None:
             return
         now = time.monotonic()
-        dt = min(.05, max(0.0, now - self.boss_last_update.get(player_id, now)))
-        self.boss_last_update[player_id] = now
-        invulnerable = now < player.get('invulnerable_until', 0.0)
-        facing = {'up': (0.0, -1.0), 'down': (0.0, 1.0),
-                  'left': (-1.0, 0.0), 'right': (1.0, 0.0)}
-        snapshot = BossPlayerState(
-            str(player_id), player['x'], player['y'], health=player.get('health', 8),
-            max_health=player.get('max_health', 8),
-            facing=facing.get(player.get('facing'), (0.0, 1.0)),
-            invulnerable=invulnerable,
-        )
-        encounter.update(dt, snapshot)
+        if dt is None:
+            dt = min(.05, max(0.0, now - self.shared_boss_last_update))
+        else:
+            dt = min(.05, max(0.0, float(dt)))
+        self.shared_boss_last_update = now
+
+        arena_players = self._boss_arena_players()
+        if not arena_players:
+            self._reset_shared_boss_encounter()
+            return
+
+        facing_map = {'up': (0.0, -1.0), 'down': (0.0, 1.0),
+                      'left': (-1.0, 0.0), 'right': (1.0, 0.0)}
+
+        if self.shared_boss_completion_deadline is not None:
+            snapshots = [
+                BossPlayerState(
+                    str(pid), p['x'], p['y'], health=p.get('health', 8),
+                    max_health=p.get('max_health', 8),
+                    facing=facing_map.get(p.get('facing'), (0.0, 1.0)),
+                    invulnerable=True,
+                )
+                for pid, p in arena_players
+            ]
+            encounter.update(dt, snapshots)
+            encounter.consume_events()
+            if now >= self.shared_boss_completion_deadline:
+                final_result = encounter.get_result()
+                reason = 'victory' if final_result == EncounterResult.VICTORY else 'defeat'
+                for pid, _ in list(arena_players):
+                    self._return_player_from_boss(pid, final_result, reason=reason, now=now)
+                self._reset_shared_boss_encounter()
+            return
+
+        snapshots = [
+            BossPlayerState(
+                str(pid), p['x'], p['y'], health=p.get('health', 8),
+                max_health=p.get('max_health', 8),
+                facing=facing_map.get(p.get('facing'), (0.0, 1.0)),
+                invulnerable=now < p.get('invulnerable_until', 0.0),
+            )
+            for pid, p in arena_players
+        ]
+        encounter.update(dt, snapshots)
+
+        players_by_str = {str(pid): (pid, p) for pid, p in arena_players}
+        newly_defeated = []
+        victory_completed = False
+        defeat_completed = False
+
         for event in encounter.consume_events():
-            if (event.type == PLAYER_HIT and event.data.get('player_id') == str(player_id)
-                    and now >= player.get('invulnerable_until', 0.0)):
+            if event.type == PLAYER_HIT:
+                entry = players_by_str.get(str(event.data.get('player_id')))
+                if entry is None:
+                    continue
+                pid, player = entry
+                if now < player.get('invulnerable_until', 0.0):
+                    continue
                 player['health'] = max(0, player.get('health', 8) - event.data.get('damage', 0))
                 player['invulnerable_until'] = now + float(event.data.get('invulnerability', .7))
                 player['damage_revision'] = player.get('damage_revision', 0) + 1
@@ -810,40 +963,69 @@ class GameServer:
                     (player['x'] + float(knock_x) * .08, player['y'] + float(knock_y) * .08),
                 )
                 player['x'], player['y'] = nx, ny
+                if player['health'] <= 0:
+                    newly_defeated.append(pid)
             elif event.type == BOSS_DAMAGED:
-                player['combat_xp'] = player.get('combat_xp', 0) + max(
-                    1, round(event.data.get('damage', 1))
-                )
-                player['combat_revision'] = player.get('combat_revision', 0) + 1
+                entry = players_by_str.get(str(event.data.get('player_id')))
+                if entry is not None:
+                    _, attacker = entry
+                    attacker['combat_xp'] = attacker.get('combat_xp', 0) + max(
+                        1, round(event.data.get('damage', 1))
+                    )
+                    attacker['combat_revision'] = attacker.get('combat_revision', 0) + 1
             elif event.type == ENCOUNTER_COMPLETED:
                 result = EncounterResult(event.data['result'])
-                player['boss_result'] = result.value
                 if result == EncounterResult.VICTORY:
-                    player['boss_defeated'] = True
-                self.boss_completion_deadlines[player_id] = now + (
-                    1.8 if result == EncounterResult.VICTORY else 1.0
-                )
-        deadline = self.boss_completion_deadlines.get(player_id)
-        if deadline is not None and now >= deadline:
-            victory = player.get('boss_result') == EncounterResult.VICTORY.value
-            return_position = tuple(player.get('boss_return') or self.world.boss_return)
-            player.update(x=return_position[0], y=return_position[1], boss_active=False,
-                          moving=False, health=max(1, player.get('health', 0)) if victory
-                          else player.get('max_health', 8),
-                          invulnerable_until=now + .7)
+                    victory_completed = True
+                else:
+                    defeat_completed = True
+
+        if victory_completed:
+            self.shared_boss_defeated = True
+            for _, player in arena_players:
+                player['boss_result'] = EncounterResult.VICTORY.value
+                player['boss_exit_reason'] = 'victory'
+            self.shared_boss_completion_deadline = now + 1.8
+            return
+
+        if newly_defeated or defeat_completed:
+            living_remaining = [
+                pid for pid, p in arena_players if p.get('health', 0) > 0
+            ]
+            if living_remaining:
+                for pid in newly_defeated:
+                    self._return_player_from_boss(
+                        pid, EncounterResult.DEFEAT, reason='defeat', now=now
+                    )
+            else:
+                if encounter.get_result() == EncounterResult.IN_PROGRESS:
+                    encounter.forfeit()
+                    encounter.consume_events()
+                for _, player in arena_players:
+                    player['boss_result'] = EncounterResult.DEFEAT.value
+                    player['boss_exit_reason'] = 'defeat'
+                self.shared_boss_completion_deadline = now + 1.0
+
+    def update_treant_boss(self, player_id=None):
+        """Compatibility wrapper advancing the shared boss encounter."""
+        self.update_shared_treant_boss()
 
     def treant_state(self, player_id):
         player = self.players[player_id]
-        encounter = self.boss_encounters.get(player_id)
+        in_arena = player.get('zone') == ZONE_BOSS_ARENA
+        encounter = self.shared_boss_encounter if in_arena else None
         return dict(
-            rescued_villages=list(player.get('rescued_villages', [])),
-            ancient_keys=player.get('ancient_keys', 0),
-            portal_unlocked=player.get('portal_unlocked', False),
-            boss_defeated=player.get('boss_defeated', False),
-            boss_active=player.get('boss_active', False),
+            rescued_villages=list(self.shared_rescued_villages),
+            ancient_keys=self.shared_ancient_keys,
+            portal_unlocked=self.shared_portal_unlocked,
+            boss_defeated=self.shared_boss_defeated,
+            boss_active=in_arena,
+            zone=player.get('zone', ZONE_OVERWORLD),
             boss_result=player.get('boss_result', EncounterResult.IN_PROGRESS.value),
+            boss_exit_reason=player.get('boss_exit_reason'),
             boss=(encounter.get_state_snapshot() if encounter is not None else None),
             player_position=[player.get('x', 0), player.get('y', 0)],
+            damage_revision=player.get('damage_revision', 0),
             health=player.get('health', 8),
             max_health=player.get('max_health', 8),
         )
@@ -872,7 +1054,10 @@ class GameServer:
             'bow': (8.5, 2, .32),
         }
         if (attacker is None or target is None or target_id == attacker_id or kind not in rules
+                or not attacker.get('in_game', False) or not target.get('in_game', False)
                 or attacker.get('boss_active') or target.get('boss_active')
+                or attacker.get('zone', ZONE_OVERWORLD) != ZONE_OVERWORLD
+                or target.get('zone', ZONE_OVERWORLD) != ZONE_OVERWORLD
                 or not attacker.get('spawn_confirmed') or not target.get('spawn_confirmed')):
             return False
         reach, damage, cooldown = rules[kind]
@@ -939,6 +1124,7 @@ class GameServer:
             self.players[player_id] = dict(x=spawn[0], y=spawn[1], facing='down', moving=False,
                                            sailing=False, sail_raised=True, spawn_confirmed=False,
                                            spawn_revision=0, health=8, max_health=8,
+                                           in_game=False,
                                            combat_revision=0, kills=0, deaths=0,
                                            combat_xp=0,
                                            damage_revision=0,
@@ -948,11 +1134,12 @@ class GameServer:
                                            attack_timer=0.0, combo_step=0,
                                            last_entity_attack_at=-100.0,
                                            last_entity_attack_id=None,
-                                           rescued_villages=[], ancient_keys=0,
-                                           portal_unlocked=False, boss_defeated=False,
+                                           zone=ZONE_OVERWORLD,
                                            boss_active=False,
                                            boss_result=EncounterResult.IN_PROGRESS.value,
+                                           boss_exit_reason=None,
                                            last_boss_attack_at=-100.0,
+                                           last_boss_move_at=time.monotonic(),
                                            boss_combo_step=0, sword_level=1)
         last_sequence = 0
         last_combat_sequence = 0
@@ -965,11 +1152,11 @@ class GameServer:
             with self.lock:
                 hello = dict(id=player_id, seed=self.world.seed, world_version=WORLD_VERSION, resources=True,
                              pvp=True, animal_authority=True, enemy_authority=True, naval_authority=True,
-                             treant_progress=True, treant_boss_authority=True,
+                             treant_progress=True, treant_boss_authority=True, shared_treant_boss=True,
                              islands={str(k): v for k, v in self.island_owners.items()}, winner=self.winner,
                              inflation=self.get_inflation(), capture_count=self.capture_count,
                              spawn=list(spawn), spawn_island=spawn_island,
-                             health=8, max_health=8, combat_revision=0, combat_xp=0,
+                             health=8, max_health=8, combat_revision=0, damage_revision=0, combat_xp=0,
                              kills=0, deaths=0,
                              treant=self.treant_state(player_id),
                              animals=self.animal_snapshot(),
@@ -1003,12 +1190,33 @@ class GameServer:
                             dt = min(0.1, max(0.0, now - self._last_sim_time))
                             self._step_simulation_locked(dt)
                         player = self.players[player_id]
+                        was_in_game = player.get('in_game', False)
+                        if isinstance(update.get('in_game'), bool):
+                            player['in_game'] = update['in_game']
+                        elif not modern or 'in_game' not in update:
+                            # Legacy clients only send updates once inside gameplay.
+                            player['in_game'] = True
+                        if was_in_game and not player['in_game']:
+                            player['moving'] = False
+                            if player.get('zone') == ZONE_BOSS_ARENA:
+                                self._return_player_from_boss(
+                                    player_id, EncounterResult.DEFEAT, reason='retreat'
+                                )
+                                if not self._boss_arena_players():
+                                    self._reset_shared_boss_encounter()
+
                         was_spawn_confirmed = player.get('spawn_confirmed', False)
-                        if update.get('respawn') and player.get('spawn_confirmed'):
+                        client_zone = update.get('zone')
+                        if (player['in_game'] and update.get('respawn')
+                                and player.get('spawn_confirmed')
+                                and player.get('zone', ZONE_OVERWORLD) == ZONE_OVERWORLD):
                             player['last_damage_source'] = None
                             self.respawn_combat_player(player_id, player)
                         sent_x, sent_y = update.get('x'), update.get('y')
-                        spawn_confirmed = (bool(update.get('spawn_confirmed'))
+                        spawn_confirmed = (player['in_game']
+                                           and bool(update.get('spawn_confirmed'))
+                                           and player.get('zone', ZONE_OVERWORLD) == ZONE_OVERWORLD
+                                           and client_zone != ZONE_BOSS_ARENA
                                            and isinstance(sent_x, (int, float))
                                            and isinstance(sent_y, (int, float))
                                            and math.hypot(sent_x - player['x'], sent_y - player['y']) < 0.5)
@@ -1017,29 +1225,47 @@ class GameServer:
                         for key in ('x', 'y', 'boat_angle', 'sail_angle'):
                             value = update.get(key, player.get(key, 0))
                             if isinstance(value, (int, float)) and math.isfinite(value):
-                                if (key in ('x', 'y') and player.get('boss_active')):
+                                if key in ('x', 'y') and (
+                                        player.get('zone') == ZONE_BOSS_ARENA
+                                        or client_zone == ZONE_BOSS_ARENA):
                                     continue
-                                if key not in ('x', 'y') or player.get('spawn_confirmed'):
+                                if key not in ('x', 'y') or (player.get('spawn_confirmed') and player['in_game']):
                                     player[key] = value
-                        if (player.get('boss_active')
+                        if (player['in_game'] and player.get('zone') == ZONE_BOSS_ARENA
+                                and self.shared_boss_completion_deadline is None
                                 and isinstance(sent_x, (int, float)) and math.isfinite(sent_x)
                                 and isinstance(sent_y, (int, float)) and math.isfinite(sent_y)):
-                            encounter = self.boss_encounters.get(player_id)
+                            encounter = self.shared_boss_encounter
                             if encounter is not None:
-                                dx, dy = sent_x - player['x'], sent_y - player['y']
-                                distance = math.hypot(dx, dy)
-                                if distance > .65:
-                                    dx, dy = dx / distance * .65, dy / distance * .65
-                                player['x'], player['y'] = encounter.constrain_motion(
-                                    (player['x'], player['y']),
-                                    (player['x'] + dx, player['y'] + dy),
+                                in_arena_packet = (
+                                    client_zone == ZONE_BOSS_ARENA
+                                    or (client_zone is None
+                                        and 0.0 <= sent_x <= encounter.config.arena_width
+                                        and 0.0 <= sent_y <= encounter.config.arena_height)
                                 )
+                                if in_arena_packet:
+                                    now = time.monotonic()
+                                    move_dt = min(0.5, max(0.05, now - player.get('last_boss_move_at', now - 0.1)))
+                                    player['last_boss_move_at'] = now
+                                    max_step = min(3.5, max(1.25, move_dt * 9.0 + 0.75))
+                                    dx, dy = sent_x - player['x'], sent_y - player['y']
+                                    distance = math.hypot(dx, dy)
+                                    if distance > max_step:
+                                        dx, dy = dx / distance * max_step, dy / distance * max_step
+                                    player['x'], player['y'] = encounter.constrain_motion(
+                                        (player['x'], player['y']),
+                                        (player['x'] + dx, player['y'] + dy),
+                                    )
                         facing = update.get('facing')
                         if facing in ('up', 'down', 'left', 'right'):
                             player['facing'] = facing
                         for key in ('moving', 'sailing', 'sail_raised'):
                             if isinstance(update.get(key), bool):
                                 player[key] = update[key]
+                        if not player['in_game']:
+                            player['moving'] = False
+                        if player.get('zone') == ZONE_BOSS_ARENA:
+                            player['sailing'] = False
                         attack_kind = update.get('attack_kind')
                         player['attack_kind'] = attack_kind if attack_kind in ('normal', 'crouch', 'dash') else None
                         attack_timer = update.get('attack_timer', 0.0)
@@ -1050,7 +1276,7 @@ class GameServer:
                         ran_entity_attack = False
                         ran_treant_action = False
                         client_enemy_authority = bool(update.get('enemy_authority', False))
-                        if modern:
+                        if modern and player['in_game']:
                             for request in update.get('harvests', []):
                                 seq = request.get('seq', 0)
                                 if isinstance(seq, int) and seq > last_sequence and was_spawn_confirmed:
@@ -1127,9 +1353,12 @@ class GameServer:
                                         trade['status'] = 'cancelled'
 
                         if ran_treant_action:
-                            self.update_treant_boss(player_id)
+                            self.update_shared_treant_boss(0.0)
 
-                        others = {pid: dict(p) for pid, p in self.players.items() if pid != player_id}
+                        others = {
+                            pid: dict(p) for pid, p in self.players.items()
+                            if pid != player_id and p.get('in_game', False)
+                        }
                         response = (dict(players=others, resources=self.resources.snapshot(), ack=last_sequence,
                                          combat_ack=last_combat_sequence,
                                          entity_ack=last_entity_sequence,
@@ -1144,6 +1373,7 @@ class GameServer:
                                          spawn_confirmed=player.get('spawn_confirmed', False),
                                          health=player.get('health', 8), max_health=player.get('max_health', 8),
                                          combat_revision=player.get('combat_revision', 0),
+                                         damage_revision=player.get('damage_revision', 0),
                                          combat_xp=player.get('combat_xp', 0),
                                          authoritative_position=[player.get('x', 0), player.get('y', 0)],
                                          kills=player.get('kills', 0), deaths=player.get('deaths', 0),
@@ -1167,9 +1397,8 @@ class GameServer:
                 self.spawn_islands.pop(player_id, None)
                 self._player_swing_hits.pop(player_id, None)
                 self.pickup_events.pop(player_id, None)
-                self.boss_encounters.pop(player_id, None)
-                self.boss_last_update.pop(player_id, None)
-                self.boss_completion_deadlines.pop(player_id, None)
+                if self.shared_boss_encounter is not None and not self._boss_arena_players():
+                    self._reset_shared_boss_encounter()
                 # Cancel pending trades by this player
                 for t in self.trades.values():
                     if t.get('from_pid') == player_id and t.get('status') == 'pending':
@@ -1259,7 +1488,7 @@ class ServerRunner:
         if game is None:
             return 0
         with game.lock:
-            return len(game.players)
+            return sum(1 for p in game.players.values() if p.get('in_game', False))
 
     def _log(self, message):
         if not self._quiet and sys.stdout is not None:

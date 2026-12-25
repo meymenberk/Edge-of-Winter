@@ -610,18 +610,22 @@ class EnemyAISystem:
             return None
         if isinstance(player, dict):
             if ("x" not in player or "y" not in player
+                    or not player.get("in_game", True)
                     or not player.get("spawn_confirmed", True)
                     or player.get("sailing", False)
                     or player.get("boss_active", False)
+                    or player.get("zone", "overworld") != "overworld"
                     or player.get("health", 1) <= 0):
                 return None
             return (player.get("id", default_id), float(player["x"]), float(player["y"]),
                     player.get("island_index"))
         if not (hasattr(player, "x") and hasattr(player, "y")):
             return None
-        if (not getattr(player, "spawn_confirmed", True)
+        if (not getattr(player, "in_game", True)
+                or not getattr(player, "spawn_confirmed", True)
                 or getattr(player, "sailing", False)
                 or getattr(player, "boss_active", False)
+                or getattr(player, "zone", "overworld") != "overworld"
                 or getattr(player, "health", 1) <= 0):
             return None
         return (getattr(player, "id", default_id), float(player.x), float(player.y),
@@ -882,16 +886,20 @@ class NavalEncounterSystem:
         for pid, entry in items:
             if isinstance(entry, dict):
                 if ("x" not in entry or "y" not in entry
+                        or not entry.get("in_game", True)
                         or not entry.get("spawn_confirmed", True)
                         or not entry.get("sailing", False)
                         or entry.get("boss_active", False)
+                        or entry.get("zone", "overworld") != "overworld"
                         or entry.get("health", 1) <= 0):
                     continue
                 sailing_targets.append((entry.get("id", pid), float(entry["x"]), float(entry["y"])))
             elif (hasattr(entry, "x") and hasattr(entry, "y")
+                  and getattr(entry, "in_game", True)
                   and getattr(entry, "spawn_confirmed", True)
                   and getattr(entry, "sailing", False)
                   and not getattr(entry, "boss_active", False)
+                  and getattr(entry, "zone", "overworld") == "overworld"
                   and getattr(entry, "health", 1) > 0):
                 sailing_targets.append((getattr(entry, "id", pid), float(entry.x), float(entry.y)))
 
