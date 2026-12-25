@@ -1512,9 +1512,9 @@ class TreantBossEncounter:
             (w - 3.7 - 0.55, 8.8 - 0.55, 1.1, 0.55),
             # Root hazard
             (2.9 - 0.5, 6.7 - 0.5, 1.0, 0.5),
-            # Portal left and right stone pillars (lane between remains open)
-            (w / 2 - 1.9, self.portal_spawn[1] - 0.4, 0.7, 0.6),
-            (w / 2 + 1.2, self.portal_spawn[1] - 0.4, 0.7, 0.6),
+            # Portal left and right stone pillars (central doorway lane remains open)
+            (w / 2 - 2.35, self.portal_spawn[1] - 0.85, 1.25, 1.10),
+            (w / 2 + 1.10, self.portal_spawn[1] - 0.85, 1.25, 1.10),
         )
 
     def _quilt_material(self, source_indices: Sequence[int], width: int, height: int,

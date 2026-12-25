@@ -16,6 +16,9 @@ COLS, ROWS = 640, 384
 ISLAND_COUNT = 42
 MIN_RADIUS, MAX_RADIUS = 26, 46
 PLAYER_HALF_SIZE = 0.17
+BOSS_PORTAL_COLLISION_HALF_W = 1.45
+BOSS_PORTAL_COLLISION_TOP = 1.15
+BOSS_PORTAL_COLLISION_BOTTOM = 0.12
 SEA_LEVEL, SAND_LEVEL, MOUNTAIN_LEVEL = 0.0, 0.09, 0.48
 VILLAGE_CHANCE = 0.60
 RESOURCES = ("Odun", "Tahil", "Tas")
@@ -389,6 +392,30 @@ def generate_ports(world):
     return ports
 
 
+def boss_portal_collision_rect(world):
+    """Return (left, top, right, bottom) solid footprint for the overworld boss gate."""
+    portal = getattr(world, "boss_portal", None)
+    if not portal:
+        return None
+    px, py = portal
+    return (
+        px - BOSS_PORTAL_COLLISION_HALF_W,
+        py - BOSS_PORTAL_COLLISION_TOP,
+        px + BOSS_PORTAL_COLLISION_HALF_W,
+        py + BOSS_PORTAL_COLLISION_BOTTOM,
+    )
+
+
+def _overlaps_boss_portal(x, y, portal):
+    if not portal:
+        return False
+    px, py = portal
+    return (x + PLAYER_HALF_SIZE > px - BOSS_PORTAL_COLLISION_HALF_W
+            and x - PLAYER_HALF_SIZE < px + BOSS_PORTAL_COLLISION_HALF_W
+            and y + PLAYER_HALF_SIZE > py - BOSS_PORTAL_COLLISION_TOP
+            and y - PLAYER_HALF_SIZE < py + BOSS_PORTAL_COLLISION_BOTTOM)
+
+
 def can_stand(world, x, y, is_sailing):
     for ox in (-PLAYER_HALF_SIZE, PLAYER_HALF_SIZE):
         for oy in (-PLAYER_HALF_SIZE, PLAYER_HALF_SIZE):
@@ -400,6 +427,8 @@ def can_stand(world, x, y, is_sailing):
             else:
                 if world.heights[ty][tx] < SEA_LEVEL: return False
                 if (tx, ty) in world.buildings: return False
+    if not is_sailing and _overlaps_boss_portal(x, y, getattr(world, "boss_portal", None)):
+        return False
     return True
 
 
@@ -448,10 +477,18 @@ def find_boss_portal(world):
     if not candidates:
         raise RuntimeError("No safe portal location was found on Crimsonroot Isle")
     _, _, px, py = max(candidates)
-    returns = ((px, py + 2.0), (px + 2.0, py), (px - 2.0, py), (px, py - 2.0))
-    return_point = next((point for point in returns
-                         if can_stand(world, point[0], point[1], False)), (px, py + 1.0))
-    return (px, py), return_point
+    portal = (px, py)
+    returns = (
+        (px, py + 2.0), (px + 2.2, py + 0.5), (px - 2.2, py + 0.5),
+        (px + 2.2, py), (px - 2.2, py), (px, py - 2.0), (px, py + 1.25),
+    )
+    return_point = next(
+        (point for point in returns
+         if not _overlaps_boss_portal(point[0], point[1], portal)
+         and can_stand(world, point[0], point[1], False)),
+        (px, py + 1.25),
+    )
+    return portal, return_point
 
 
 def island_spawn_points(world):

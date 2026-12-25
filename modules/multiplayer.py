@@ -181,6 +181,11 @@ class NetworkClient:
         with self.lock:
             self.pending_respawn = True
 
+    def place_treant_portal_key(self):
+        if not self.treant_progress_supported:
+            return False
+        return self._queue_treant_action('place_portal_key')
+
     def unlock_treant_portal(self):
         if not self.treant_progress_supported:
             return False

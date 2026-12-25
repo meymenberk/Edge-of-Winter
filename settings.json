@@ -6,5 +6,6 @@
   "window_width": 1586,
   "window_height": 897,
   "pixel_perfect": false,
-  "music_volume": 0
+  "music_volume": 0,
+  "offline_mode": false
 }

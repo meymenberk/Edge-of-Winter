@@ -71,6 +71,7 @@ class GameSettings:
     window_height: int = 780
     pixel_perfect: bool = False
     music_volume: int = 70
+    offline_mode: bool = False
 
     def validated(self) -> "GameSettings":
         stable_seed(self.world_seed)
@@ -82,7 +83,7 @@ class GameSettings:
         height = max(360, min(4320, int(self.window_height)))
         volume = max(0, min(100, int(self.music_volume)))
         return GameSettings(str(self.world_seed).strip(), host, port, mode, width, height,
-                            bool(self.pixel_perfect), volume)
+                            bool(self.pixel_perfect), volume, bool(self.offline_mode))
 
 
 def load_settings(path: Path = SETTINGS_FILE) -> GameSettings:

@@ -41,8 +41,9 @@ import pygame
 import numpy as np
 
 from modules.audio_manager import AudioManager
-from modules.display import (VIEWPORT, apply_display_mode, desktop_size, enable_hidpi_awareness,
-                             fit_window_size, logical_mouse_pos, window_size_options)
+from modules.display import (VIEWPORT, Viewport, apply_display_mode, desktop_size,
+                             enable_hidpi_awareness, fit_window_size, logical_mouse_pos,
+                             window_size_options)
 from modules.localization import (DEVELOPER_CREDIT, GAME_TITLE, RESOURCE_ACTIONS, TREANT_STORY,
                                   action_label, creature_name, format_amounts, item_name, tr,
                                   weapon_name)
@@ -2550,8 +2551,9 @@ class GameSession:
         self.rescue_map_rect = pygame.Rect(GAME_WIDTH // 2 - 180, self.hud_conquer_rect.y - 154, 360, 142)
         self.victory_continue_rect = pygame.Rect(GAME_WIDTH // 2 - 190, GAME_HEIGHT // 2 + 100, 180, 42)
         self.victory_menu_rect = pygame.Rect(GAME_WIDTH // 2 + 10, GAME_HEIGHT // 2 + 100, 180, 42)
-        self.pause_resume_rect = pygame.Rect(GAME_WIDTH // 2 - 120, GAME_HEIGHT // 2 - 40, 240, 40)
-        self.pause_menu_rect = pygame.Rect(GAME_WIDTH // 2 - 120, GAME_HEIGHT // 2 + 15, 240, 40)
+        self.pause_resume_rect = pygame.Rect(GAME_WIDTH // 2 - 120, GAME_HEIGHT // 2 - 58, 240, 38)
+        self.pause_settings_rect = pygame.Rect(GAME_WIDTH // 2 - 120, GAME_HEIGHT // 2 - 10, 240, 38)
+        self.pause_menu_rect = pygame.Rect(GAME_WIDTH // 2 - 120, GAME_HEIGHT // 2 + 38, 240, 38)
         if hasattr(self, "cam_x") and not self.boss_active:
             # Re-clamp the camera to the new view so the world edge never shows.
             self.cam_x, self.cam_y = get_local_camera(self.player)
@@ -3192,10 +3194,10 @@ class GameSession:
                 action = action_label("inspect")
             elif self.treant_progress.portal_unlocked:
                 action = action_label("enter")
-            elif self.treant_progress.keys_held >= 3:
-                action = action_label("unseal")
+            elif self.treant_progress.keys_held >= 1:
+                action = action_label("place_seal", placed=self.treant_progress.portal_keys_placed)
             else:
-                action = action_label("seals", held=self.treant_progress.keys_held)
+                action = action_label("seals", placed=self.treant_progress.portal_keys_placed)
             return InteractionHint(interact, action, (px, py - 1.65), "portal")
 
         campfire = self.nearby_campfire()
@@ -3480,12 +3482,14 @@ class GameSession:
         self.inventory["Kadim Anahtar"] = self.treant_progress.keys_held
         speaker, pages = TREANT_STORY[step]
         self.dialogue.open(speaker, pages)
-        self.add_toast(tr("toast.key_found", held=self.treant_progress.keys_held),
-                       color=(255, 208, 82))
+        self.add_toast(
+            tr("toast.key_found", held=min(3, self.treant_progress.keys_held + self.treant_progress.portal_keys_placed)),
+            color=(255, 208, 82),
+        )
         self.request_autosave()
         return True
 
-    def near_treant_portal(self, radius=1.75):
+    def near_treant_portal(self, radius=2.45):
         if self.is_sailing or not self.world.boss_portal:
             return False
         index, _, _ = self.current_island_info()
@@ -3494,27 +3498,35 @@ class GameSession:
                 and math.hypot(self.player.x - px, self.player.y - py) <= radius)
 
     def interact_treant_portal(self):
-        """Unlock or enter the encounter; proximity alone never teleports."""
+        """Place keys one by one, unlock on 3/3, or enter; proximity alone never teleports."""
         progress = self.treant_progress
         if progress.boss_defeated:
             self.add_toast(tr("toast.curse_broken"), color=(190, 220, 160))
             return False
         if not progress.portal_unlocked:
-            if progress.keys_held < 3:
-                self.add_toast(tr("toast.seals_missing", held=progress.keys_held),
-                               color=(225, 158, 105))
+            if progress.keys_held < 1:
+                self.add_toast(
+                    tr("toast.seals_missing", placed=progress.portal_keys_placed, held=progress.keys_held),
+                    color=(225, 158, 105),
+                )
                 return False
             if (self.network and self.network.connected
                     and getattr(self.network, 'treant_progress_supported', False)):
-                if self.network.unlock_treant_portal():
-                    self.add_toast(tr("toast.seals_verifying"), color=(255, 180, 65))
+                if self.network.place_treant_portal_key():
+                    self.add_toast(tr("toast.seal_placing"), color=(255, 180, 65))
                     return True
                 return False
-            if not progress.unlock_portal():
+            if not progress.place_portal_key():
                 return False
-            self.inventory["Kadim Anahtar"] = 0
-            self.portal_unlock_timer = self.portal_unlock_duration
-            self.add_toast(tr("toast.portal_opening"), color=(255, 180, 65))
+            self.inventory["Kadim Anahtar"] = progress.keys_held
+            if progress.portal_unlocked:
+                self.portal_unlock_timer = self.portal_unlock_duration
+                self.add_toast(tr("toast.portal_opening"), color=(255, 180, 65))
+            else:
+                self.add_toast(
+                    tr("toast.seal_placed", placed=progress.portal_keys_placed),
+                    color=(255, 208, 82),
+                )
             self.request_autosave()
             return True
         if self.portal_unlock_timer > 0 or self.boss_active:
@@ -3761,16 +3773,22 @@ class GameSession:
         server_ids = [int(value) for value in state.get('rescued_villages', ())]
         server_unlocked = bool(state.get('portal_unlocked', False))
         server_defeated = bool(state.get('boss_defeated', False))
+        server_placed = max(0, min(3, int(state.get(
+            'portal_keys_placed', 3 if server_unlocked else 0
+        ))))
+        if server_unlocked:
+            server_placed = 3
 
         if initial:
             for village_id in server_ids:
                 self.treant_progress.record_village_rescue(village_id)
+            self.treant_progress.portal_keys_placed = server_placed
             if server_unlocked:
                 self.treant_progress.portal_unlocked = True
                 self.treant_progress.keys_held = 0
                 self.inventory["Kadim Anahtar"] = 0
             else:
-                server_keys = max(0, min(3, int(state.get('ancient_keys', self.treant_progress.keys_held))))
+                server_keys = max(0, min(3 - server_placed, int(state.get('ancient_keys', self.treant_progress.keys_held))))
                 self.treant_progress.keys_held = server_keys
                 self.inventory["Kadim Anahtar"] = server_keys
             if server_defeated:
@@ -3784,8 +3802,10 @@ class GameSession:
                 if step is not None:
                     new_steps.append(step)
         if new_steps and not server_unlocked and not server_defeated:
-            self.inventory["Kadim Anahtar"] = self.treant_progress.keys_held
-            self.add_toast(tr("toast.key_found", held=self.treant_progress.keys_held),
+            server_keys = max(0, min(3 - server_placed, int(state.get('ancient_keys', self.treant_progress.keys_held))))
+            self.treant_progress.keys_held = server_keys
+            self.inventory["Kadim Anahtar"] = server_keys
+            self.add_toast(tr("toast.key_found", held=min(3, server_keys + server_placed)),
                            color=(255, 208, 82))
             busy = (self.boss_active or self.paused or self.dialogue.active
                     or self.fishing.active or self.grain_game.active
@@ -3795,14 +3815,22 @@ class GameSession:
                 speaker, pages = TREANT_STORY[max(new_steps)]
                 self.dialogue.open(speaker, pages)
 
+        if server_placed > self.treant_progress.portal_keys_placed:
+            self.treant_progress.portal_keys_placed = server_placed
+            if not server_unlocked:
+                self.add_toast(tr("toast.seal_placed", placed=server_placed),
+                               color=(255, 208, 82))
+
         if server_unlocked and not self.treant_progress.portal_unlocked:
+            self.treant_progress.portal_keys_placed = 3
             self.treant_progress.portal_unlocked = True
             self.treant_progress.keys_held = 0
             self.inventory["Kadim Anahtar"] = 0
             self.portal_unlock_timer = self.portal_unlock_duration
             self.add_toast(tr("toast.server_portal"), color=(255, 190, 70))
         elif not server_unlocked:
-            server_keys = max(0, min(3, int(state.get('ancient_keys', 0))))
+            server_keys = max(0, min(3 - server_placed, int(state.get('ancient_keys', 0))))
+            self.treant_progress.portal_keys_placed = server_placed
             self.treant_progress.keys_held = server_keys
             self.inventory["Kadim Anahtar"] = server_keys
 
@@ -4451,6 +4479,8 @@ class GameSession:
             elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
                 if self.pause_resume_rect.collidepoint(logical_pos):
                     self.paused = False
+                elif self.pause_settings_rect.collidepoint(logical_pos):
+                    return "SETTINGS"
                 elif self.pause_menu_rect.collidepoint(logical_pos):
                     self.paused = False
                     return "MENU"
@@ -5402,11 +5432,19 @@ class GameSession:
                     sx = round(portal_x * LOCAL_TILE_SIZE) - camera_x
                     sy = round(portal_y * LOCAL_TILE_SIZE) - camera_y
                     screen.blit(sprite, sprite.get_rect(midbottom=(sx, sy + 5)))
-                    rune_count = (3 if self.treant_progress.portal_unlocked
-                                  else self.treant_progress.keys_held)
-                    if self.portal_unlock_timer > 0:
-                        rune_count = 3
-                    for rune in range(rune_count):
+                    placed_count = (3 if self.treant_progress.portal_unlocked or self.portal_unlock_timer > 0
+                                    else self.treant_progress.portal_keys_placed)
+                    # Fixed 3-seal sockets on the stone arch clearly show inserted progress.
+                    socket_offsets = ((-44, -92), (0, -118), (44, -92))
+                    for slot, (ox, oy) in enumerate(socket_offsets):
+                        pos = (sx + ox, sy + oy)
+                        pygame.draw.circle(screen, (36, 22, 26), pos, 9)
+                        pygame.draw.circle(screen, (118, 86, 62), pos, 9, 2)
+                        if slot < placed_count:
+                            glow = 2 + round(2 * (math.sin(self.game_time * 5.5 + slot * 1.4) + 1) / 2)
+                            pygame.draw.circle(screen, (255, 196, 66), pos, 5 + glow // 2)
+                            pygame.draw.circle(screen, (255, 244, 175), pos, 3)
+                    for rune in range(placed_count):
                         angle = self.game_time * 1.8 + rune * math.tau / 3
                         point = (round(sx + math.cos(angle) * 43),
                                  round(sy - 18 + math.sin(angle) * 17))
@@ -5517,9 +5555,12 @@ class GameSession:
             if self.near_treant_portal():
                 if self.treant_progress.portal_unlocked:
                     info += " | " + tr("hud.portal_enter", interact=interact)
+                elif self.treant_progress.keys_held >= 1:
+                    info += " | " + tr("hud.portal_place_seal", interact=interact,
+                                       placed=self.treant_progress.portal_keys_placed)
                 else:
                     info += " | " + tr("hud.portal_locked", interact=interact,
-                                       held=self.treant_progress.keys_held)
+                                       placed=self.treant_progress.portal_keys_placed)
             elif self.nearby_campfire():
                 info += " | " + tr("hud.campfire", interact=interact)
             elif npc:
@@ -5663,13 +5704,15 @@ class GameSession:
         # In-Game Pause Modal
         if self.paused:
             pixel_overlay(screen, alpha=180)
-            mw, mh = (420, 260) if self.hosted_address else (360, 220)
+            mw, mh = (420, 300) if self.hosted_address else (360, 255)
             mx = (GAME_WIDTH - mw) // 2
-            my = (GAME_HEIGHT - 220) // 2
+            my = (GAME_HEIGHT - 255) // 2
             pixel_window(screen, (mx, my, mw, mh), tr("pause.title"), self.font,
                          accent=COLOR_BORDER_OUTER, title_color=COLOR_TEXT_GOLD)
             pixel_button(screen, self.pause_resume_rect, tr("pause.resume"), self.font,
                          self.pause_resume_rect.collidepoint(logical_mouse_pos), text_color=(255, 230, 160))
+            pixel_button(screen, self.pause_settings_rect, tr("pause.settings"), self.font,
+                         self.pause_settings_rect.collidepoint(logical_mouse_pos), text_color=(255, 230, 160))
             pixel_button(screen, self.pause_menu_rect, tr("pause.menu"), self.font,
                          self.pause_menu_rect.collidepoint(logical_mouse_pos), text_color=(255, 230, 160))
             if self.hosted_address:
@@ -5684,20 +5727,24 @@ class GameSession:
         if not self.treant_progress.quest_active:
             return
         progress = self.treant_progress
-        held = 3 if progress.portal_unlocked else progress.keys_held
+        placed = 3 if progress.portal_unlocked else progress.portal_keys_placed
         if progress.boss_defeated:
             goal, color = tr("quest.complete"), (170, 230, 150)
         elif progress.portal_unlocked:
             goal, color = tr("quest.goal_boss"), (255, 190, 120)
-        elif progress.keys_held >= 3:
+        elif progress.keys_held >= 1 and placed + progress.keys_held >= 3:
             goal, color = tr("quest.goal_portal"), (255, 190, 120)
+        elif progress.keys_held >= 1:
+            goal, color = tr("quest.goal_place_seal", placed=placed), (255, 208, 120)
         else:
             goal, color = tr("quest.goal_keys"), (232, 194, 155)
-        width = max(280, self.small_font.size(goal)[0] + 34)
+        status_line = (tr("quest.seals_done") if progress.portal_unlocked
+                       else tr("quest.keys", held=progress.keys_held, placed=placed))
+        width = max(280, self.small_font.size(goal)[0] + 34, self.small_font.size(status_line)[0] + 34)
         panel = pygame.Rect(12, 154, width, 86)
         content = pixel_window(screen, panel, TREANT_QUEST_NAME.upper(), self.small_font,
                                accent=(171, 103, 43), header=22, alpha=220)
-        draw_text(screen, self.small_font, tr("quest.keys", held=held),
+        draw_text(screen, self.small_font, status_line,
                   (content.x + 8, content.y + 4), (255, 218, 125))
         draw_text(screen, self.small_font, goal, (content.x + 8, content.y + 24), color)
 
@@ -6221,9 +6268,11 @@ class BackgroundPreloader:
     Asynchronously executes expensive world generation and networking checks in a
     background daemon thread, safely passing prepared data to the main thread via a queue.
     """
-    def __init__(self, host='127.0.0.1', port=5555, audio=None, world_seed=42, expected_seed=None):
+    def __init__(self, host='127.0.0.1', port=5555, audio=None, world_seed=42,
+                 expected_seed=None, offline_mode=False):
         self.host = host
         self.port = port
+        self.offline_mode = bool(offline_mode)
         self.status = PreloadStatus.NOT_STARTED
         self.progress = 0.0
         self.status_text = tr("preload.not_started")
@@ -6253,10 +6302,16 @@ class BackgroundPreloader:
     def _worker(self):
         try:
             self.progress = 0.05
-            self.status_text = tr("preload.network")
-
-            connect_timeout = 1.5 if self.network.expected_seed is not None else 0.6
-            connected = self.network.try_connect(timeout=connect_timeout)
+            if self.offline_mode:
+                self.network.disconnect()
+                self.network.status = 'OFFLINE'
+                self.network.error_msg = ''
+                self.network.id, self.network.seed = 0, self.configured_seed
+                connected = False
+            else:
+                self.status_text = tr("preload.network")
+                connect_timeout = 1.5 if self.network.expected_seed is not None else 0.6
+                connected = self.network.try_connect(timeout=connect_timeout)
             if self.cancelled:
                 self.network.close()
                 return
@@ -6648,8 +6703,9 @@ class AutumnGameApp:
         self.settings_focus = None
         self.settings_error = ""
         self.settings_notice = ""
-        # (validated GameSettings, warning lines) while the confirmation is open.
+        # (validated GameSettings, warning lines, mode_tag) while confirmation is open.
         self.settings_pending = None
+        self.settings_connect_pending = False
 
         # Embedded Host Game server state
         self.host_draft = {}
@@ -6700,7 +6756,8 @@ class AutumnGameApp:
         print("[INIT] Starting background game preloader...")
         self.preloader = BackgroundPreloader(
             self.settings.server_address, self.settings.server_port, self.audio,
-            stable_seed(self.settings.world_seed))
+            stable_seed(self.settings.world_seed),
+            offline_mode=self.settings.offline_mode)
         self.preloader.start()
         self.audio.play_menu_music()
 
@@ -6923,29 +6980,48 @@ class AutumnGameApp:
         except OSError as exc:
             print(f"[SETTINGS] Could not save display mode: {exc}")
 
+    def _settings_viewport(self):
+        """Viewport mapping menu-space (1024x576) modals over either MENU or GAME."""
+        if self.state == "MENU":
+            return VIEWPORT
+        try:
+            window_size = pygame.display.get_window_size()
+        except pygame.error:
+            window_size = None
+        return Viewport((MENU_WIDTH, MENU_HEIGHT)).update(
+            self.window.get_size(), (MENU_WIDTH, MENU_HEIGHT),
+            self.settings.pixel_perfect, window_size,
+        )
+
+    def _settings_mouse_pos(self, pos=None):
+        pointer = pygame.mouse.get_pos() if pos is None else pos
+        return self._settings_viewport().to_logical(pointer)
+
     SETTINGS_FIELDS = ("world_seed", "server_address", "server_port")
 
     def settings_layout(self):
-        mx, my = (MENU_WIDTH - 540) // 2, (MENU_HEIGHT - 500) // 2
+        mx, my = (MENU_WIDTH - 580) // 2, (MENU_HEIGHT - 528) // 2
         cx, cy = (MENU_WIDTH - 440) // 2, (MENU_HEIGHT - 210) // 2
-        row = lambda index: my + 48 + index * 38
+        row = lambda index: my + 44 + index * 34
         return {
-            "panel": pygame.Rect(mx, my, 540, 500),
-            "world_seed": pygame.Rect(mx + 200, row(0), 220, 28),
-            "random": pygame.Rect(mx + 428, row(0), 84, 28),
-            "server_address": pygame.Rect(mx + 200, row(1), 312, 28),
-            "server_port": pygame.Rect(mx + 200, row(2), 110, 28),
-            "host": pygame.Rect(mx + 324, row(2), 188, 28),
-            "display": pygame.Rect(mx + 200, row(3), 220, 28),
-            "size_prev": pygame.Rect(mx + 200, row(4), 32, 28),
-            "size_value": pygame.Rect(mx + 236, row(4), 148, 28),
-            "size_next": pygame.Rect(mx + 388, row(4), 32, 28),
-            "scaling": pygame.Rect(mx + 200, row(5), 220, 28),
-            "volume_down": pygame.Rect(mx + 200, row(6), 32, 28),
-            "volume_value": pygame.Rect(mx + 236, row(6), 148, 28),
-            "volume_up": pygame.Rect(mx + 388, row(6), 32, 28),
-            "apply": pygame.Rect(mx + 125, my + 432, 130, 32),
-            "cancel": pygame.Rect(mx + 285, my + 432, 130, 32),
+            "panel": pygame.Rect(mx, my, 580, 528),
+            "world_seed": pygame.Rect(mx + 204, row(0), 248, 28),
+            "random": pygame.Rect(mx + 460, row(0), 96, 28),
+            "server_address": pygame.Rect(mx + 204, row(1), 352, 28),
+            "server_port": pygame.Rect(mx + 204, row(2), 116, 28),
+            "host": pygame.Rect(mx + 332, row(2), 224, 28),
+            "connect": pygame.Rect(mx + 204, row(3), 172, 28),
+            "offline": pygame.Rect(mx + 384, row(3), 172, 28),
+            "display": pygame.Rect(mx + 204, row(4) + 4, 220, 28),
+            "size_prev": pygame.Rect(mx + 204, row(5) + 4, 32, 28),
+            "size_value": pygame.Rect(mx + 240, row(5) + 4, 148, 28),
+            "size_next": pygame.Rect(mx + 392, row(5) + 4, 32, 28),
+            "scaling": pygame.Rect(mx + 204, row(6) + 4, 220, 28),
+            "volume_down": pygame.Rect(mx + 204, row(7) + 4, 32, 28),
+            "volume_value": pygame.Rect(mx + 240, row(7) + 4, 148, 28),
+            "volume_up": pygame.Rect(mx + 392, row(7) + 4, 32, 28),
+            "apply": pygame.Rect(mx + 145, my + 460, 130, 32),
+            "cancel": pygame.Rect(mx + 305, my + 460, 130, 32),
             "confirm_panel": pygame.Rect(cx, cy, 440, 210),
             "confirm_yes": pygame.Rect(cx + 70, cy + 160, 130, 32),
             "confirm_no": pygame.Rect(cx + 240, cy + 160, 130, 32),
@@ -6961,7 +7037,8 @@ class AutumnGameApp:
                                "display_mode": self.settings.display_mode,
                                "window_size": (self.settings.window_width, self.settings.window_height),
                                "pixel_perfect": self.settings.pixel_perfect,
-                               "music_volume": self.settings.music_volume}
+                               "music_volume": self.settings.music_volume,
+                               "offline_mode": self.settings.offline_mode}
         self.settings_focus = None
         self.settings_error = ""
         self.settings_notice = ""
@@ -6972,25 +7049,36 @@ class AutumnGameApp:
         self.settings_focus = None
         self.settings_pending = None
 
+    def _build_draft_settings(self, offline_override=None):
+        host, port = validate_endpoint(self.settings_draft["server_address"],
+                                       self.settings_draft["server_port"])
+        seed_text = self.settings_draft["world_seed"].strip()
+        stable_seed(seed_text)
+        draft = self.settings_draft
+        width, height = draft.get("window_size", (self.settings.window_width, self.settings.window_height))
+        offline_val = (bool(offline_override) if offline_override is not None
+                       else bool(draft.get("offline_mode", self.settings.offline_mode)))
+        return GameSettings(
+            seed_text, host, port,
+            draft.get("display_mode", self.settings.display_mode), width, height,
+            draft.get("pixel_perfect", self.settings.pixel_perfect),
+            draft.get("music_volume", self.settings.music_volume),
+            offline_val,
+        ).validated()
+
     def _apply_settings(self):
         """Validate the draft; regenerate only after an explicit confirmation."""
         try:
-            host, port = validate_endpoint(self.settings_draft["server_address"],
-                                           self.settings_draft["server_port"])
-            seed_text = self.settings_draft["world_seed"].strip()
-            stable_seed(seed_text)
+            new = self._build_draft_settings()
         except ValueError as exc:
             self.settings_error, self.settings_notice = str(exc), ""
             return
-        draft = self.settings_draft
-        width, height = draft.get("window_size", (self.settings.window_width, self.settings.window_height))
-        new = GameSettings(seed_text, host, port,
-                           draft.get("display_mode", self.settings.display_mode), width, height,
-                           draft.get("pixel_perfect", self.settings.pixel_perfect),
-                           draft.get("music_volume", self.settings.music_volume)).validated()
-        seed_changed = seed_text != self.settings.world_seed
-        server_changed = (host, port) != (self.settings.server_address, self.settings.server_port)
-        if not (seed_changed or server_changed):
+        seed_changed = new.world_seed != self.settings.world_seed
+        server_changed = (new.server_address, new.server_port) != (
+            self.settings.server_address, self.settings.server_port
+        )
+        offline_changed = new.offline_mode != self.settings.offline_mode
+        if not (seed_changed or server_changed or offline_changed):
             if (self._presentation(new) == self._presentation(self.settings)
                     and self.is_fullscreen == (new.display_mode == "fullscreen")):
                 self.close_settings()
@@ -7011,19 +7099,89 @@ class AutumnGameApp:
         connected = self.preloader.network.connected
         if session is None and not connected:
             # Nothing has been played yet: no world or connection would be lost.
-            self._commit_settings(new)
+            self._commit_settings(new, connect_attempt=(not new.offline_mode))
             return
         lines = []
         if seed_changed:
             lines.append(tr("settings.confirm_regen"))
-        if server_changed:
+        if new.offline_mode:
+            lines.append(tr("settings.confirm_offline"))
+        elif server_changed or offline_changed:
             lines.append(tr("settings.confirm_reconnect"))
         if connected:
             lines.append(tr("settings.confirm_disconnect"))
         if session is not None:
             lines.append(tr("settings.confirm_progress"))
         self.settings_error = ""
-        self.settings_pending = (new, lines)
+        self.settings_pending = (new, lines, "apply")
+
+    def _request_connect(self):
+        """Force a fresh connection attempt using the current address/port."""
+        try:
+            new = self._build_draft_settings(offline_override=False)
+        except ValueError as exc:
+            self.settings_error, self.settings_notice = str(exc), ""
+            return
+        self.settings_draft["offline_mode"] = False
+        session = self.preloader.game_session
+        if session is not None and session.boss_active:
+            self.settings_error, self.settings_notice = tr("settings.busy"), ""
+            return
+        connected = self.preloader.network.connected
+        hosting = self.hosted_server is not None and self.hosted_server.is_active
+        if session is None and not connected and not hosting:
+            self._commit_settings(
+                new,
+                notice_text=tr("settings.connecting_notice", host=new.server_address, port=new.server_port),
+                connect_attempt=True,
+            )
+            return
+        lines = [tr("settings.confirm_connect", host=new.server_address, port=new.server_port)]
+        if connected or hosting:
+            lines.append(tr("settings.confirm_disconnect"))
+        if session is not None:
+            lines.append(tr("settings.confirm_progress"))
+        self.settings_error = ""
+        self.settings_pending = (new, lines, "connect")
+
+    def _request_offline(self):
+        """Switch cleanly into offline singleplayer mode without erasing server config."""
+        try:
+            new = self._build_draft_settings(offline_override=True)
+        except ValueError as exc:
+            self.settings_error, self.settings_notice = str(exc), ""
+            return
+        self.settings_draft["offline_mode"] = True
+        session = self.preloader.game_session
+        if session is not None and session.boss_active:
+            self.settings_error, self.settings_notice = tr("settings.busy"), ""
+            return
+        connected = self.preloader.network.connected
+        hosting = self.hosted_server is not None and self.hosted_server.is_active
+        seed_changed = new.world_seed != self.settings.world_seed
+        # Already offline on the same seed with a loaded session: just persist offline_mode.
+        if not connected and not hosting and not seed_changed and session is not None:
+            try:
+                save_settings(new)
+            except OSError as exc:
+                self.settings_error, self.settings_notice = tr("settings.save_failed", error=exc), ""
+                return
+            self._apply_presentation(new)
+            self.settings_connect_pending = False
+            self.settings_error, self.settings_notice = "", tr("settings.offline_enabled")
+            return
+        if session is None and not connected and not hosting:
+            self._commit_settings(new, notice_text=tr("settings.offline_enabled"), connect_attempt=False)
+            return
+        lines = [tr("settings.confirm_offline")]
+        if seed_changed:
+            lines.append(tr("settings.confirm_regen"))
+        if connected or hosting:
+            lines.append(tr("settings.confirm_disconnect"))
+        if session is not None:
+            lines.append(tr("settings.confirm_progress"))
+        self.settings_error = ""
+        self.settings_pending = (new, lines, "offline")
 
     @staticmethod
     def _presentation(settings):
@@ -7040,32 +7198,58 @@ class AutumnGameApp:
                 or self.is_fullscreen != (new.display_mode == "fullscreen")):
             self.apply_display(new)
 
-    def _commit_settings(self, new):
+    def _commit_settings(self, new, notice_text=None, connect_attempt=False):
         try:
             save_settings(new)
         except OSError as exc:
             self.settings_error, self.settings_notice = tr("settings.save_failed", error=exc), ""
             self.settings_pending = None
             return
+        was_in_game = self.state == "GAME"
         if self.preloader.game_session is not None:
             # Offline progress is kept per world seed, so switching worlds is safe.
             self.save_game_progress("settings")
+            self.preloader.game_session.set_in_game(False)
             self.preloader.game_session.deactivate_audio()
         self.stop_hosted_server(restart_preloader=False)
         self.session_started = False
         self.preloader.cancel()
         self._apply_presentation(new)
-        self.preloader = BackgroundPreloader(new.server_address, new.server_port, self.audio,
-                                             stable_seed(new.world_seed))
+        if was_in_game:
+            self.state = "MENU"
+            self.update_letterbox()
+            self.audio.play_menu_music()
+        self.preloader = BackgroundPreloader(
+            new.server_address, new.server_port, self.audio,
+            stable_seed(new.world_seed),
+            offline_mode=new.offline_mode,
+        )
         self.preloader.start()
         self.settings_pending = None
+        self.settings_connect_pending = bool(connect_attempt and not new.offline_mode)
         self.settings_error = ""
-        self.settings_notice = tr("settings.saved")
+        self.settings_notice = tr("settings.saved") if notice_text is None else notice_text
+
+    def _confirm_pending_settings(self):
+        if self.settings_pending is None:
+            return
+        new = self.settings_pending[0]
+        tag = self.settings_pending[2] if len(self.settings_pending) > 2 else "apply"
+        if tag == "connect":
+            self._commit_settings(
+                new,
+                notice_text=tr("settings.connecting_notice", host=new.server_address, port=new.server_port),
+                connect_attempt=True,
+            )
+        elif tag == "offline":
+            self._commit_settings(new, notice_text=tr("settings.offline_enabled"), connect_attempt=False)
+        else:
+            self._commit_settings(new, connect_attempt=(not new.offline_mode))
 
     def _settings_key(self, event):
         if self.settings_pending is not None:
             if event.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_y):
-                self._commit_settings(self.settings_pending[0])
+                self._confirm_pending_settings()
             elif event.key in (pygame.K_ESCAPE, pygame.K_n):
                 self.settings_pending = None
             return
@@ -7097,7 +7281,7 @@ class AutumnGameApp:
         layout = self.settings_layout()
         if self.settings_pending is not None:
             if layout["confirm_yes"].collidepoint(lx, ly):
-                self._commit_settings(self.settings_pending[0])
+                self._confirm_pending_settings()
             elif layout["confirm_no"].collidepoint(lx, ly):
                 self.settings_pending = None
             return
@@ -7113,7 +7297,18 @@ class AutumnGameApp:
             seed_val = draft.get("world_seed", self.settings.world_seed)
             port_val = draft.get("server_port", str(self.settings.server_port))
             self.close_settings()
+            if self.state == "GAME" and self.preloader.game_session is not None:
+                self.preloader.game_session.save_progress("host")
+                self.preloader.game_session.set_in_game(False)
+                self.preloader.game_session.deactivate_audio()
+                self.state = "MENU"
+                self.update_letterbox()
+                self.audio.play_menu_music()
             self.open_host_modal(seed_override=seed_val, port_override=port_val)
+        elif layout["connect"].collidepoint(lx, ly):
+            self._request_connect()
+        elif layout["offline"].collidepoint(lx, ly):
+            self._request_offline()
         elif layout["display"].collidepoint(lx, ly):
             draft["display_mode"] = "windowed" if draft["display_mode"] == "fullscreen" else "fullscreen"
         elif layout["size_prev"].collidepoint(lx, ly) or layout["size_next"].collidepoint(lx, ly):
@@ -7249,6 +7444,7 @@ class AutumnGameApp:
                 self.settings.server_port,
                 self.audio,
                 stable_seed(self.settings.world_seed),
+                offline_mode=self.settings.offline_mode,
             )
             self.preloader.start()
         return was_active
@@ -7361,10 +7557,19 @@ class AutumnGameApp:
                 self.toggle_fullscreen()
 
             if self.state == "GAME" and self.preloader.game_session:
+                if self.show_settings:
+                    if event.type == pygame.KEYDOWN:
+                        self._settings_key(event)
+                    elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                        sx, sy = self._settings_mouse_pos(event.pos)
+                        self._settings_click(sx, sy)
+                    continue
                 pointer = event.pos if hasattr(event, "pos") else pygame.mouse.get_pos()
                 lx, ly = self.window_to_logical(pointer)
                 action = self.preloader.game_session.handle_event(event, (lx, ly))
-                if action == "MENU":
+                if action == "SETTINGS":
+                    self.open_settings()
+                elif action == "MENU":
                     self.preloader.game_session.save_progress("menu")
                     self.preloader.game_session.set_in_game(False)
                     self.preloader.game_session.deactivate_audio()
@@ -7710,7 +7915,7 @@ class AutumnGameApp:
         self._menu_dim(180)
         layout = self.settings_layout()
         panel = layout["panel"]
-        mouse = self.window_to_logical(pygame.mouse.get_pos())
+        mouse = self._settings_mouse_pos()
         modal_open = self.settings_pending is not None
         self._menu_window(panel, tr("settings.title"))
 
@@ -7732,7 +7937,10 @@ class AutumnGameApp:
             self.font_renderer.draw_text(self.menu_surface, shown, (rect.x + 7, rect.y + 7),
                                          font_type="small", color=COLOR_TEXT_GOLD)
         draft = self.settings_draft
-        rows = (("display", "settings.display_label"), ("size_value", "settings.window_size"),
+        net = self.preloader.network
+        hosting = self.hosted_server is not None and self.hosted_server.is_active
+        rows = (("connect", "settings.connection"),
+                ("display", "settings.display_label"), ("size_value", "settings.window_size"),
                 ("scaling", "settings.scaling"), ("volume_value", "settings.music_volume"))
         for name, key in rows:
             self.font_renderer.draw_text(self.menu_surface, tr(key) + ":", (panel.x + 24, layout[name].y + 7),
@@ -7741,6 +7949,8 @@ class AutumnGameApp:
         values = {
             "random": tr("settings.random"),
             "host": tr("menu.host_game"),
+            "connect": tr("settings.reconnect") if net.connected else tr("settings.connect"),
+            "offline": tr("settings.disconnect") if (net.connected or hosting) else tr("settings.play_offline"),
             "display": tr("settings.fullscreen") if draft["display_mode"] == "fullscreen" else tr("settings.windowed"),
             "size_prev": "<", "size_next": ">", "volume_down": "-", "volume_up": "+",
             "scaling": tr("settings.pixel_perfect") if draft["pixel_perfect"] else tr("settings.fit"),
@@ -7762,18 +7972,24 @@ class AutumnGameApp:
                                          (layout["volume_up"].right + 10, layout["volume_value"].y + 7),
                                          font_type="small", color=COLOR_TEXT_MUTED)
 
-        net = self.preloader.network
         session = self.preloader.game_session
         active_seed = session.seed if session is not None else "-"
-        status = (tr("settings.online", host=net.host, port=net.port) if net.connected
-                  else tr("settings.offline"))
-        info_y = panel.y + 318
+        if self.preloader.status == PreloadStatus.LOADING and not self.preloader.offline_mode:
+            status = tr("settings.connecting")
+        elif net.connected:
+            status = tr("settings.online", host=net.host, port=net.port)
+        elif self.settings.offline_mode:
+            status = tr("settings.offline_manual")
+        else:
+            status = tr("settings.offline")
+        info_y = panel.y + 332
         self.font_renderer.draw_text(self.menu_surface,
                                      tr("settings.status", configured=stable_seed(self.settings.world_seed),
                                         active=active_seed, status=status),
                                      (panel.x + 24, info_y), font_type="small", color=COLOR_TEXT_MUTED)
-        if (not net.connected and net.error_msg and self.preloader.status == PreloadStatus.READY):
-            failed = tr("settings.connection_failed", host=net.host, port=net.port, error=net.error_msg[:48])
+        if (not net.connected and not self.settings.offline_mode and net.error_msg
+                and self.preloader.status == PreloadStatus.READY):
+            failed = tr("settings.connection_failed", host=net.host, port=net.port, error=net.error_msg[:54])
             for index, line in enumerate(self._wrap_menu_text(failed, panel.width - 48)[:2]):
                 self.font_renderer.draw_text(self.menu_surface, line, (panel.x + 24, info_y + 20 + index * 16),
                                              font_type="small", color=(220, 150, 80))
@@ -7782,7 +7998,7 @@ class AutumnGameApp:
         if message:
             for index, line in enumerate(self._wrap_menu_text(message, panel.width - 48)[:2]):
                 self.font_renderer.draw_text_centered(self.menu_surface, line,
-                                                      (panel.centerx, panel.y + 386 + index * 16),
+                                                      (panel.centerx, panel.y + 408 + index * 16),
                                                       font_type="small", color=color)
         self._menu_button(layout["apply"], tr("settings.apply"),
                           not modal_open and layout["apply"].collidepoint(mouse), font_type="med")
@@ -7885,10 +8101,23 @@ class AutumnGameApp:
 
         elif self.state == "GAME" and self.preloader.game_session:
             # Render full gameplay with Fall Tile Set sprites onto game_surface
-            self.preloader.game_session.render(self.game_surface, (lx, ly))
+            game_mouse = (-1, -1) if self.show_settings else (lx, ly)
+            self.preloader.game_session.render(self.game_surface, game_mouse)
             self.window.fill(COLOR_BG_DARK)
             self.window.blit(pygame.transform.scale(self.game_surface, (self.target_w, self.target_h)),
                              (self.offset_x, self.offset_y))
+            if self.show_settings:
+                vp = self._settings_viewport()
+                base, self.menu_surface = self.menu_surface, self.menu_overlay
+                self.menu_overlay.fill((0, 0, 0, 0))
+                try:
+                    self.render_settings_modal()
+                finally:
+                    self.menu_surface = base
+                self.window.blit(
+                    pygame.transform.scale(self.menu_overlay, vp.target_size),
+                    vp.offset,
+                )
 
         pygame.display.flip()
 
@@ -7901,6 +8130,25 @@ class AutumnGameApp:
             # 1. Poll embedded host server & background preloader
             self._poll_hosted_server()
             self.preloader.poll(self.customization)
+            if self.settings_connect_pending:
+                if self.preloader.status == PreloadStatus.READY:
+                    self.settings_connect_pending = False
+                    net = self.preloader.network
+                    if net.connected:
+                        self.settings_error = ""
+                        self.settings_notice = tr("settings.connected_ok", host=net.host, port=net.port)
+                    else:
+                        self.settings_notice = ""
+                        self.settings_error = tr(
+                            "settings.connection_failed",
+                            host=net.host,
+                            port=net.port,
+                            error=(net.error_msg or "Server unreachable")[:60],
+                        )
+                elif self.preloader.status == PreloadStatus.ERROR:
+                    self.settings_connect_pending = False
+                    self.settings_notice = ""
+                    self.settings_error = self.preloader.status_text
 
             # 2. Update ambient effects
             for p in self.particles:

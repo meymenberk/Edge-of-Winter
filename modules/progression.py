@@ -50,6 +50,7 @@ class TreantQuestProgress:
     """
     rescued_village_ids: set[int] = field(default_factory=set)
     keys_held: int = 0
+    portal_keys_placed: int = 0
     # The tracker starts at 0/3 so the goal is visible before the first rescue.
     quest_active: bool = True
     portal_unlocked: bool = False
@@ -64,18 +65,35 @@ class TreantQuestProgress:
         self.rescued_village_ids.add(village_id)
         if len(self.rescued_village_ids) > 3:
             return None
-        self.keys_held = min(3, self.keys_held + 1)
+        if not self.portal_unlocked and not self.boss_defeated:
+            max_holdable = max(0, 3 - self.portal_keys_placed)
+            self.keys_held = min(max_holdable, self.keys_held + 1)
         self.quest_active = True
         step = len(self.rescued_village_ids)
         self.dialogue_steps_seen.add(step)
         return step
 
+    def place_portal_key(self):
+        """Insert one held Ancient Key into the boss portal; unlocks on the 3rd."""
+        if self.portal_unlocked or self.portal_keys_placed >= 3 or self.keys_held <= 0:
+            return False
+        self.keys_held -= 1
+        self.portal_keys_placed += 1
+        if self.portal_keys_placed >= 3:
+            self.portal_unlocked = True
+        return True
+
     def unlock_portal(self):
         if self.portal_unlocked:
             return True
-        if self.keys_held != 3:
+        if self.portal_keys_placed >= 3:
+            self.portal_unlocked = True
+            return True
+        if self.keys_held + self.portal_keys_placed < 3:
             return False
-        self.keys_held = 0
+        needed = 3 - self.portal_keys_placed
+        self.keys_held = max(0, self.keys_held - needed)
+        self.portal_keys_placed = 3
         self.portal_unlocked = True
         return True
 
@@ -89,6 +107,7 @@ class TreantQuestProgress:
         return {
             "rescued_village_ids": sorted(self.rescued_village_ids),
             "keys_held": self.keys_held,
+            "portal_keys_placed": self.portal_keys_placed,
             "quest_active": self.quest_active,
             "portal_unlocked": self.portal_unlocked,
             "boss_defeated": self.boss_defeated,
@@ -114,15 +133,24 @@ class TreantQuestProgress:
                     pass
             return result
 
+        portal_unlocked = bool(data.get("portal_unlocked", False))
         try:
-            keys_held = max(0, min(3, int(data.get("keys_held", 0))))
+            raw_placed = data.get("portal_keys_placed", 3 if portal_unlocked else 0)
+            portal_keys_placed = max(0, min(3, int(raw_placed)))
+        except (TypeError, ValueError):
+            portal_keys_placed = 3 if portal_unlocked else 0
+        if portal_unlocked:
+            portal_keys_placed = 3
+        try:
+            keys_held = max(0, min(3 - portal_keys_placed, int(data.get("keys_held", 0))))
         except (TypeError, ValueError):
             keys_held = 0
         return cls(
             rescued_village_ids=int_set("rescued_village_ids"),
             keys_held=keys_held,
+            portal_keys_placed=portal_keys_placed,
             quest_active=bool(data.get("quest_active", True)),
-            portal_unlocked=bool(data.get("portal_unlocked", False)),
+            portal_unlocked=portal_unlocked,
             boss_defeated=bool(data.get("boss_defeated", False)),
             dialogue_steps_seen=int_set("dialogue_steps_seen"),
             achievements={str(value) for value in values("achievements")},

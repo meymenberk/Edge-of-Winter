@@ -124,6 +124,7 @@ class GameServer:
         # World-shared Ancient Key / portal progression and single live Platanus instance.
         self.shared_rescued_villages = []
         self.shared_ancient_keys = 0
+        self.shared_portal_keys_placed = 0
         self.shared_portal_unlocked = False
         self.shared_boss_defeated = False
         self.shared_boss_encounter = None
@@ -699,10 +700,31 @@ class GameServer:
                 and island_index not in self.shared_rescued_villages
                 and len(self.shared_rescued_villages) < 3):
             self.shared_rescued_villages.append(island_index)
-            self.shared_ancient_keys = min(3, len(self.shared_rescued_villages))
+            max_holdable = max(0, 3 - self.shared_portal_keys_placed)
+            self.shared_ancient_keys = min(max_holdable, self.shared_ancient_keys + 1)
         owned = sum(1 for owner in self.island_owners.values() if owner == player_id)
         if owned >= 6 and self.winner is None:
             self.winner = player_id
+        return True
+
+    def apply_portal_key_placement(self, player_id):
+        """Insert one shared Ancient Key into the portal; unlocks globally on 3/3."""
+        player = self.players.get(player_id)
+        if (player is None or not player.get('in_game', False)
+                or not player.get('spawn_confirmed') or player.get('sailing')
+                or player.get('zone', ZONE_OVERWORLD) != ZONE_OVERWORLD
+                or player.get('boss_active')):
+            return False
+        if self.shared_portal_unlocked:
+            return True
+        px, py = self.world.boss_portal
+        if (self.shared_ancient_keys < 1 or self.shared_portal_keys_placed >= 3
+                or math.hypot(player['x'] - px, player['y'] - py) > 2.75):
+            return False
+        self.shared_ancient_keys -= 1
+        self.shared_portal_keys_placed += 1
+        if self.shared_portal_keys_placed >= 3:
+            self.shared_portal_unlocked = True
         return True
 
     def apply_portal_unlock(self, player_id):
@@ -715,12 +737,15 @@ class GameServer:
         if self.shared_portal_unlocked:
             return True
         px, py = self.world.boss_portal
-        if (self.shared_ancient_keys != 3
-                or math.hypot(player['x'] - px, player['y'] - py) > 2.1):
+        if math.hypot(player['x'] - px, player['y'] - py) > 2.75:
             return False
-        self.shared_ancient_keys = 0
-        self.shared_portal_unlocked = True
-        return True
+        if self.shared_portal_keys_placed + self.shared_ancient_keys >= 3:
+            needed = 3 - self.shared_portal_keys_placed
+            self.shared_ancient_keys = max(0, self.shared_ancient_keys - needed)
+            self.shared_portal_keys_placed = 3
+            self.shared_portal_unlocked = True
+            return True
+        return self.apply_portal_key_placement(player_id)
 
     def _boss_arena_players(self):
         return [
@@ -791,7 +816,7 @@ class GameServer:
                 or not player.get('spawn_confirmed')):
             return False
         px, py = self.world.boss_portal
-        if math.hypot(player['x'] - px, player['y'] - py) > 2.1:
+        if math.hypot(player['x'] - px, player['y'] - py) > 2.75:
             return False
         now = time.monotonic()
         if self.shared_boss_encounter is None:
@@ -1017,6 +1042,7 @@ class GameServer:
         return dict(
             rescued_villages=list(self.shared_rescued_villages),
             ancient_keys=self.shared_ancient_keys,
+            portal_keys_placed=self.shared_portal_keys_placed,
             portal_unlocked=self.shared_portal_unlocked,
             boss_defeated=self.shared_boss_defeated,
             boss_active=in_arena,
@@ -1296,7 +1322,9 @@ class GameServer:
                                 seq = request.get('seq', 0)
                                 if isinstance(seq, int) and seq > last_progress_sequence:
                                     action = request.get('action')
-                                    if action == 'unlock_portal':
+                                    if action == 'place_portal_key':
+                                        self.apply_portal_key_placement(player_id)
+                                    elif action == 'unlock_portal':
                                         self.apply_portal_unlock(player_id)
                                     elif action == 'enter_boss':
                                         self.start_treant_boss(player_id)
