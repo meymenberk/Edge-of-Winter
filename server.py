@@ -200,6 +200,7 @@ class GameServer:
     def _step_simulation_locked(self, dt):
         dt = min(0.1, max(0.0, float(dt)))
         self._last_sim_time = time.monotonic()
+        self.update_player_knockbacks(dt)
         self.update_animals(dt)
         self.update_monsters(dt)
         self.update_naval(dt)
@@ -420,6 +421,77 @@ class GameServer:
                     and math.hypot(p.get('x', 0.0) - x, p.get('y', 0.0) - y) <= 16.0):
                 self._push_combat_event(pid, **event)
 
+    def update_player_knockbacks(self, dt):
+        """Step authoritative overworld knockback velocity while awaiting victim ack."""
+        dt = min(0.05, max(0.0, float(dt)))
+        if dt <= 0.0:
+            return
+        now = time.monotonic()
+        for player in self.players.values():
+            if (not player.get('in_game', False)
+                    or player.get('zone', ZONE_OVERWORLD) != ZONE_OVERWORLD
+                    or player.get('sailing')):
+                player['kb_vx'] = 0.0
+                player['kb_vy'] = 0.0
+                continue
+            kvx = float(player.get('kb_vx', 0.0))
+            kvy = float(player.get('kb_vy', 0.0))
+            if (abs(kvx) + abs(kvy)) <= 0.05:
+                player['kb_vx'] = 0.0
+                player['kb_vy'] = 0.0
+                continue
+            # Once the client has acknowledged the knockback revision, the client
+            # drives the remainder of the knockback slide locally (avoiding double movement).
+            if player.get('knockback_acked', 0) >= player.get('knockback_revision', 0):
+                player['kb_vx'] = 0.0
+                player['kb_vy'] = 0.0
+                continue
+            speed = math.hypot(kvx, kvy)
+            steps = max(1, min(10, int(math.ceil(speed * dt / 0.10))))
+            sub_dt = dt / steps
+            for _ in range(steps):
+                nx = player['x'] + kvx * sub_dt
+                ny = player['y'] + kvy * sub_dt
+                if can_stand(self.world, nx, player['y'], False):
+                    player['x'] = nx
+                else:
+                    kvx = 0.0
+                if can_stand(self.world, player['x'], ny, False):
+                    player['y'] = ny
+                else:
+                    kvy = 0.0
+                decay = math.exp(-6.5 * sub_dt)
+                kvx *= decay
+                kvy *= decay
+            if (abs(kvx) + abs(kvy)) <= 0.05 or now >= player.get('knockback_lock_until', 0.0):
+                kvx = kvy = 0.0
+            player['kb_vx'] = kvx
+            player['kb_vy'] = kvy
+
+    def _apply_player_knockback(self, player, dx, dy, initial_push, kb_speed, now=None):
+        """Apply authoritative overworld knockback and lock stale pre-hit positions until ack."""
+        if player.get('sailing') or player.get('zone', ZONE_OVERWORLD) != ZONE_OVERWORLD:
+            return
+        now = time.monotonic() if now is None else now
+        dist = math.hypot(dx, dy)
+        if dist <= 1e-4:
+            return
+        nx, ny = dx / dist, dy / dist
+        if initial_push > 0.0:
+            steps = max(1, min(8, int(math.ceil(initial_push / 0.10))))
+            step_x = nx * (initial_push / steps)
+            step_y = ny * (initial_push / steps)
+            for _ in range(steps):
+                tx, ty = player['x'] + step_x, player['y'] + step_y
+                if can_stand(self.world, tx, player['y'], False):
+                    player['x'] = tx
+                if can_stand(self.world, player['x'], ty, False):
+                    player['y'] = ty
+        player['kb_vx'] = nx * float(kb_speed)
+        player['kb_vy'] = ny * float(kb_speed)
+        player['knockback_revision'] = player.get('knockback_revision', 0) + 1
+        player['knockback_lock_until'] = now + 0.45
+
     def update_monsters(self, dt):
         can_walk = lambda x, y: can_stand(self.world, x, y, False)
         physics_events = self.enemy_ai.step_physics(
@@ -467,14 +539,10 @@ class GameServer:
             player['combat_revision'] = player.get('combat_revision', 0) + 1
             player['damage_revision'] = player.get('damage_revision', 0) + 1
             dx, dy = player['x'] - enemy.x, player['y'] - enemy.y
-            dist = max(0.001, math.hypot(dx, dy))
-            nx, ny = player['x'] + dx / dist * 0.48, player['y'] + dy / dist * 0.48
-            if can_stand(self.world, nx, player['y'], False):
-                player['x'] = nx
-            if can_stand(self.world, player['x'], ny, False):
-                player['y'] = ny
             if player['health'] <= 0:
                 self.respawn_combat_player(target_pid, player)
+            else:
+                self._apply_player_knockback(player, dx, dy, initial_push=0.18, kb_speed=5.2, now=now)
 
     def update_naval(self, dt):
         is_water = lambda x, y: can_stand(self.world, x, y, True)
@@ -1435,6 +1503,9 @@ class GameServer:
                       health=player.get('max_health', 8), spawn_confirmed=False,
                       spawn_revision=player.get('spawn_revision', 0) + 1,
                       combat_revision=player.get('combat_revision', 0) + 1,
+                      kb_vx=0.0, kb_vy=0.0,
+                      knockback_acked=player.get('knockback_revision', 0),
+                      knockback_lock_until=0.0,
                       invulnerable_until=time.monotonic() + 1.0)
 
     def apply_pvp_attack(self, attacker_id, request):
@@ -1449,9 +1520,9 @@ class GameServer:
             'normal': (1.85, 1, .18),
             'crouch': (2.15, 2, .34),
             'dash': (3.25, 3, .42),
-            'kick': (1.75, 1, .60),
+            'kick': (2.15, 1, .55),
             'charged': (2.55, 4, .44),
-            'bow': (8.5, 2, .32),
+            'bow': (18.0, 2, .32),
         }
         if (attacker is None or target is None or target_id == attacker_id or kind not in rules
                 or not attacker.get('in_game', False) or not target.get('in_game', False)
@@ -1487,7 +1558,8 @@ class GameServer:
             fx, fy = facing.get(attacker.get('facing'), (0, 1))
             dx, dy = target['x'] - attacker['x'], target['y'] - attacker['y']
             distance = max(.001, math.hypot(dx, dy))
-            if (dx / distance) * fx + (dy / distance) * fy < -.12:
+            min_dot = -.45 if kind == 'kick' else -.12
+            if distance > .35 and (dx / distance) * fx + (dy / distance) * fy < min_dot:
                 return False
         now = time.monotonic()
         attack_id = request.get('attack_id')
@@ -1500,12 +1572,14 @@ class GameServer:
                     return False
                 seen.add(target_id)
                 same_swing = True
-        if not same_swing and now - attacker.get('last_attack_at', -100.0) < cooldown:
+        cd_key = ('last_pvp_kick_at' if kind == 'kick'
+                  else ('last_pvp_bow_at' if kind == 'bow' else 'last_attack_at'))
+        if not same_swing and now - attacker.get(cd_key, -100.0) < cooldown:
             return False
         if now < target.get('invulnerable_until', 0.0):
             return False
         if not same_swing:
-            attacker['last_attack_at'] = now
+            attacker[cd_key] = now
             attacker['last_pvp_attack_id'] = attack_id
             self._player_pvp_swing_hits[attacker_id] = {target_id} if attack_id is not None else set()
         defense = self._check_player_defense(
@@ -1528,25 +1602,32 @@ class GameServer:
         self._push_combat_event(
             attacker_id, type='hit_dealt', damage=damage,
             crit=bool(riposte or kind in ('dash', 'charged')), riposte=riposte,
+            kick=(kind == 'kick'), defeated=(target['health'] <= 0),
             x=round(target['x'], 3), y=round(target['y'], 3),
         )
-        if kind != 'bow':
-            dx, dy = target['x'] - attacker['x'], target['y'] - attacker['y']
-            distance = max(.001, math.hypot(dx, dy))
-            force = 1.15 if kind == 'kick' else (.85 if kind == 'charged' else (.52 if kind == 'dash' else .34))
-            steps = 5 if force > 0.6 else 1
-            step_x, step_y = (dx / distance) * (force / steps), (dy / distance) * (force / steps)
-            for _ in range(steps):
-                nx, ny = target['x'] + step_x, target['y'] + step_y
-                if can_stand(self.world, nx, target['y'], False):
-                    target['x'] = nx
-                if can_stand(self.world, target['x'], ny, False):
-                    target['y'] = ny
         if target['health'] <= 0:
             attacker['kills'] = attacker.get('kills', 0) + 1
             target['deaths'] = target.get('deaths', 0) + 1
             self.respawn_combat_player(target_id, target)
         else:
+            if kind != 'bow':
+                facing_map = {'up': (0, -1), 'down': (0, 1), 'left': (-1, 0), 'right': (1, 0)}
+                fx, fy = facing_map.get(attacker.get('facing'), (0, 1))
+                dx, dy = target['x'] - attacker['x'], target['y'] - attacker['y']
+                dist = math.hypot(dx, dy)
+                if kind == 'kick':
+                    if dist > 0.05:
+                        dx = fx * 0.65 + (dx / dist) * 0.35
+                        dy = fy * 0.65 + (dy / dist) * 0.35
+                    else:
+                        dx, dy = fx, fy
+                    self._apply_player_knockback(target, dx, dy, initial_push=0.32, kb_speed=10.8, now=now)
+                elif kind == 'charged':
+                    self._apply_player_knockback(target, dx, dy, initial_push=0.24, kb_speed=8.2, now=now)
+                elif kind == 'dash':
+                    self._apply_player_knockback(target, dx, dy, initial_push=0.18, kb_speed=6.4, now=now)
+                else:
+                    self._apply_player_knockback(target, dx, dy, initial_push=0.12, kb_speed=4.6, now=now)
             target['invulnerable_until'] = now + .42
         return True
 
@@ -1560,8 +1641,14 @@ class GameServer:
                                            combat_revision=0, kills=0, deaths=0,
                                            combat_xp=0,
                                            damage_revision=0,
+                                           knockback_revision=0,
+                                           knockback_acked=0,
+                                           knockback_lock_until=0.0,
+                                           kb_vx=0.0, kb_vy=0.0,
                                            last_hit_by=None, last_damage_source=None,
                                            last_attack_at=-100.0,
+                                           last_pvp_kick_at=-100.0,
+                                           last_pvp_bow_at=-100.0,
                                            invulnerable_until=0.0,
                                            dash_unlocked=False,
                                            dodge_invuln_until=0.0, last_dodge_at=-100.0,
@@ -1603,7 +1690,8 @@ class GameServer:
                              islands={str(k): v for k, v in self.island_owners.items()}, winner=self.winner,
                              inflation=self.get_inflation(), capture_count=self.capture_count,
                              spawn=list(spawn), spawn_island=spawn_island,
-                             health=8, max_health=8, combat_revision=0, damage_revision=0, combat_xp=0,
+                             health=8, max_health=8, combat_revision=0, damage_revision=0,
+                             knockback_revision=0, knockback_vel=[0.0, 0.0], combat_xp=0,
                              kills=0, deaths=0,
                              treant=self.treant_state(player_id),
                              animals=self.animal_snapshot(),
@@ -1669,12 +1757,25 @@ class GameServer:
                                            and math.hypot(sent_x - player['x'], sent_y - player['y']) < 0.5)
                         if spawn_confirmed:
                             player['spawn_confirmed'] = True
+                        raw_kb_ack = update.get('knockback_ack')
+                        if isinstance(raw_kb_ack, int) and raw_kb_ack > player.get('knockback_acked', 0):
+                            player['knockback_acked'] = min(raw_kb_ack, player.get('knockback_revision', 0))
+                            if player['knockback_acked'] >= player.get('knockback_revision', 0):
+                                player['kb_vx'] = 0.0
+                                player['kb_vy'] = 0.0
+                                player['knockback_lock_until'] = 0.0
+                        now_pos = time.monotonic()
+                        knockback_locked = (
+                            player.get('knockback_acked', 0) < player.get('knockback_revision', 0)
+                            and now_pos < player.get('knockback_lock_until', 0.0)
+                        )
                         for key in ('x', 'y', 'boat_angle', 'sail_angle'):
                             value = update.get(key, player.get(key, 0))
                             if isinstance(value, (int, float)) and math.isfinite(value):
                                 if key in ('x', 'y') and (
                                         player.get('zone') == ZONE_BOSS_ARENA
-                                        or client_zone == ZONE_BOSS_ARENA):
+                                        or client_zone == ZONE_BOSS_ARENA
+                                        or knockback_locked):
                                     continue
                                 if key not in ('x', 'y') or (player.get('spawn_confirmed') and player['in_game']):
                                     player[key] = value
@@ -1853,6 +1954,9 @@ class GameServer:
                                          health=player.get('health', 8), max_health=player.get('max_health', 8),
                                          combat_revision=player.get('combat_revision', 0),
                                          damage_revision=player.get('damage_revision', 0),
+                                         knockback_revision=player.get('knockback_revision', 0),
+                                         knockback_vel=[round(player.get('kb_vx', 0.0), 2),
+                                                        round(player.get('kb_vy', 0.0), 2)],
                                          combat_xp=player.get('combat_xp', 0),
                                          authoritative_position=[player.get('x', 0), player.get('y', 0)],
                                          kills=player.get('kills', 0), deaths=player.get('deaths', 0),

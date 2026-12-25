@@ -1120,6 +1120,15 @@ class TreantBossEncounter:
                 return False
         return True
 
+    def hits_projectile_blocker(self, x: float, y: float, half_width: float = .04) -> bool:
+        """True only on solid arena walls/pillars/ruins/trees (allows flying over water borders)."""
+        if not (0.0 <= x <= self.config.arena_width and 0.0 <= y <= self.config.arena_height):
+            return True
+        for bx, by, bw, bh in self._blockers():
+            if bx - half_width < x < bx + bw + half_width and by - half_width < y < by + bh + half_width:
+                return True
+        return False
+
     def constrain_motion(self, old: tuple[float, float], desired: tuple[float, float],
                          half_width: float = .18) -> tuple[float, float]:
         """Axis-separated arena collision helper with anti-tunneling and smooth sliding."""

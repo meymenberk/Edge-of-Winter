@@ -45,6 +45,9 @@ class NetworkClient:
         self.max_health = 8
         self.combat_revision = 0
         self.damage_revision = 0
+        self.knockback_revision = 0
+        self.knockback_ack = 0
+        self.knockback_vel = (0.0, 0.0)
         self.combat_xp = 0
         self.in_game = False
         self.authoritative_position = None
@@ -141,6 +144,9 @@ class NetworkClient:
                 self.max_health = hello.get('max_health', 8)
                 self.combat_revision = hello.get('combat_revision', 0)
                 self.damage_revision = hello.get('damage_revision', 0)
+                self.knockback_revision = hello.get('knockback_revision', 0)
+                self.knockback_ack = self.knockback_revision
+                self.knockback_vel = (0.0, 0.0)
                 self.combat_xp = hello.get('combat_xp', 0)
                 self.in_game = False
                 self.authoritative_position = None
@@ -382,6 +388,10 @@ class NetworkClient:
             self.pending_pickups[str(drop_id)] = sequence
         return True
 
+    def set_knockback_ack(self, revision):
+        with self.lock:
+            self.knockback_ack = max(self.knockback_ack, int(revision))
+
     def set_in_game(self, in_game, x=0.0, y=0.0, facing='down', zone='overworld'):
         with self.lock:
             self.in_game = bool(in_game)
@@ -441,6 +451,7 @@ class NetworkClient:
                            combo_step=(combo_step if self.in_game else 0),
                            in_game=self.in_game,
                            spawn_confirmed=self.in_game,
+                           knockback_ack=self.knockback_ack,
                            respawn=(self.pending_respawn if self.in_game else False))
             if zone is not None:
                 payload['zone'] = str(zone)
@@ -595,6 +606,13 @@ class NetworkClient:
                                 self.combat_revision = response.get('combat_revision', self.combat_revision)
                                 if 'damage_revision' in response:
                                     self.damage_revision = response.get('damage_revision', self.damage_revision)
+                                if 'knockback_revision' in response:
+                                    self.knockback_revision = int(
+                                        response.get('knockback_revision', self.knockback_revision)
+                                    )
+                                raw_kb_vel = response.get('knockback_vel')
+                                if isinstance(raw_kb_vel, list) and len(raw_kb_vel) == 2:
+                                    self.knockback_vel = (float(raw_kb_vel[0]), float(raw_kb_vel[1]))
                                 self.combat_xp = response.get('combat_xp', self.combat_xp)
                                 raw_position = response.get('authoritative_position')
                                 if isinstance(raw_position, list) and len(raw_position) == 2:
@@ -662,6 +680,9 @@ class NetworkClient:
             self.pending_respawn = False
             self.in_game = False
             self.damage_revision = 0
+            self.knockback_revision = 0
+            self.knockback_ack = 0
+            self.knockback_vel = (0.0, 0.0)
 
     def close(self):
         self.disconnect()

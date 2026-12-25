@@ -2826,6 +2826,7 @@ class GameSession:
         self.spawn_revision = getattr(network, 'spawn_revision', 0) if network else 0
         self.network_combat_revision = getattr(network, 'combat_revision', 0) if network else 0
         self.network_damage_revision = getattr(network, 'damage_revision', 0) if network else 0
+        self.network_knockback_revision = getattr(network, 'knockback_revision', 0) if network else 0
         self.network_deaths = getattr(network, 'deaths', 0) if network else 0
         self.in_game = False
         self.entity_attack_sequence = 0
@@ -3724,7 +3725,7 @@ class GameSession:
                 self.network.arrow_launches.clear()
         if not launches:
             return
-        my_pid = self.my_player_id()
+        my_key = str(self.my_player_id())
         active_zone = "boss_arena" if self.boss_active else "overworld"
         for info in launches:
             if not isinstance(info, dict):
@@ -3736,7 +3737,8 @@ class GameSession:
             if len(self.seen_arrow_ids) > 256:
                 self.seen_arrow_ids = set(list(self.seen_arrow_ids)[-128:])
             owner_id = info.get('owner_id')
-            if owner_id == my_pid:
+            owner_key = str(owner_id) if owner_id is not None else ""
+            if owner_key == my_key:
                 continue
             zone = info.get('zone', 'overworld')
             if zone != active_zone:
@@ -3758,7 +3760,7 @@ class GameSession:
             life = min(1.8, max_range / speed + 0.05)
             arrow_obj = {
                 "arrow_id": aid,
-                "owner_id": owner_id,
+                "owner_id": owner_key,
                 "x": ax, "y": ay,
                 "vx": vx, "vy": vy,
                 "life": life,
@@ -3782,12 +3784,13 @@ class GameSession:
         cam_x, cam_y = self.boss_arena_camera()
         target_x = (mouse_pos[0] + cam_x) / LOCAL_TILE_SIZE
         target_y = (mouse_pos[1] + cam_y) / LOCAL_TILE_SIZE
-        origin_x, origin_y = self.player.x, self.player.y - 0.32
-        dx, dy = target_x - origin_x, target_y - origin_y
+        aim_x, aim_y = self.player.x, self.player.y - 0.32
+        dx, dy = target_x - aim_x, target_y - aim_y
         length = math.hypot(dx, dy)
         if length < 0.01:
             return False
         dx, dy = dx / length, dy / length
+        origin_x, origin_y = aim_x + dx * 0.42, aim_y + dy * 0.42
         stats = self.progression.stats("bow")
         self.inventory["Ok"] -= 1
         self.boss_attack_sequence += 1
@@ -3798,7 +3801,7 @@ class GameSession:
         life = min(1.8, max_range / speed + 0.05)
         self.boss_arrows.append({
             "arrow_id": arrow_id,
-            "owner_id": self.my_player_id(),
+            "owner_id": str(self.my_player_id()),
             "x": origin_x, "y": origin_y,
             "vx": vx, "vy": vy,
             "life": life,
@@ -3871,7 +3874,7 @@ class GameSession:
                                 )
                                 self.trigger_screen_shake(2.2, 0.09)
                     break
-                if arrow["traveled"] > 0.25 and not self.treant_encounter.can_stand(ax, ay, 0.04):
+                if arrow["traveled"] > 0.15 and self.treant_encounter.hits_projectile_blocker(ax, ay, 0.04):
                     arrow["life"] = 0
                     self.spawn_colored_burst(ax, ay, ((190, 175, 148), (135, 118, 98)), 4)
                     break
@@ -4219,20 +4222,27 @@ class GameSession:
                            if drop.life > 0 and drop.id not in picked]
 
     def apply_player_knockback(self, dt):
-        if self.player_knockback.length_squared() <= .002:
+        dt = min(0.05, max(0.0, float(dt)))
+        speed = self.player_knockback.length()
+        if speed <= 0.05 or dt <= 0.0:
             self.player_knockback.update(0, 0)
             return
-        next_x = self.player.x + self.player_knockback.x * dt
-        next_y = self.player.y + self.player_knockback.y * dt
-        if can_stand(self.world, next_x, self.player.y, False):
-            self.player.x = next_x
-        else:
-            self.player_knockback.x = 0
-        if can_stand(self.world, self.player.x, next_y, False):
-            self.player.y = next_y
-        else:
-            self.player_knockback.y = 0
-        self.player_knockback *= max(0.0, 1.0 - 9.0 * dt)
+        steps = max(1, min(10, int(math.ceil(speed * dt / 0.10))))
+        sub_dt = dt / steps
+        for _ in range(steps):
+            next_x = self.player.x + self.player_knockback.x * sub_dt
+            next_y = self.player.y + self.player_knockback.y * sub_dt
+            if can_stand(self.world, next_x, self.player.y, False):
+                self.player.x = next_x
+            else:
+                self.player_knockback.x = 0.0
+            if can_stand(self.world, self.player.x, next_y, False):
+                self.player.y = next_y
+            else:
+                self.player_knockback.y = 0.0
+            self.player_knockback *= math.exp(-6.5 * sub_dt)
+        if self.player_knockback.length() <= 0.05:
+            self.player_knockback.update(0, 0)
 
     def grant_quest_reward(self, reward):
         for item, amount in reward.items():
@@ -5073,11 +5083,13 @@ class GameSession:
             return False
         target_x = (mouse_pos[0] + self.cam_x) / LOCAL_TILE_SIZE
         target_y = (mouse_pos[1] + self.cam_y) / LOCAL_TILE_SIZE
-        dx, dy = target_x - self.player.x, target_y - self.player.y
+        aim_x, aim_y = self.player.x, self.player.y - 0.25
+        dx, dy = target_x - aim_x, target_y - aim_y
         length = math.hypot(dx, dy)
         if length < .01:
             return False
         dx, dy = dx / length, dy / length
+        origin_x, origin_y = aim_x + dx * 0.42, aim_y + dy * 0.42
         stats = self.progression.stats("bow")
         self.inventory["Ok"] -= 1
         arrow_id = f"ov:{self.my_player_id()}:{self.next_arrow_id}"
@@ -5088,8 +5100,8 @@ class GameSession:
         life = min(1.8, max_range / speed + 0.05)
         self.arrows.append({
             "arrow_id": arrow_id,
-            "owner_id": self.my_player_id(),
-            "x": self.player.x, "y": self.player.y,
+            "owner_id": str(self.my_player_id()),
+            "x": origin_x, "y": origin_y,
             "vx": vx, "vy": vy,
             "life": life,
             "traveled": 0.0,
@@ -5103,7 +5115,7 @@ class GameSession:
         self.arrow_cooldown = .38 / stats.attack_speed_multiplier
         self._play_sfx("bow_and_arrow", "combat", max_instances=2, restart_if_busy=True)
         if self.network and self.network.connected:
-            self.network.launch_arrow(arrow_id, "overworld", self.player.x, self.player.y, vx, vy, max_range)
+            self.network.launch_arrow(arrow_id, "overworld", origin_x, origin_y, vx, vy, max_range)
             self.net_timer = 0.05
         return True
 
@@ -5127,6 +5139,7 @@ class GameSession:
                                        self.progression.levels["sword"],
                                        attack_id=self.current_swing_id):
                 self.combat.hit_targets.add(target_key)
+                self.net_timer = 0.05
 
     def update_network_entity_melee(self):
         if not (self.network and self.network.connected and self.combat.attacking):
@@ -5173,15 +5186,21 @@ class GameSession:
             return False
         with self.network.lock:
             players = {pid: dict(data) for pid, data in self.network.other_players.items()}
-        hit_radius = .9 if self.is_sailing else .58
+        hit_radius = .9 if self.is_sailing else .62
+        owner_key = str(arrow.get("owner_id", ""))
+        my_key = str(self.my_player_id())
         for pid, data in players.items():
-            if (data.get("boss_active", False)
+            pid_key = str(pid)
+            if (pid_key == owner_key or pid_key == my_key
+                    or data.get("boss_active", False)
                     or data.get("zone", "overworld") != "overworld"
                     or bool(data.get("sailing", False)) != bool(self.is_sailing)):
                 continue
-            if math.hypot(arrow["x"] - data.get("x", -999), arrow["y"] - data.get("y", -999)) < hit_radius:
+            py_center = data.get("y", -999) - (0.0 if self.is_sailing else 0.25)
+            if math.hypot(arrow["x"] - data.get("x", -999), arrow["y"] - py_center) < hit_radius:
                 if self.network.pvp_attack(pid, "bow", arrow.get("weapon_level", 1)):
                     arrow["life"] = 0
+                    self.spawn_impact(arrow["x"], arrow["y"], 5)
                     return True
         return False
 
@@ -5316,7 +5335,7 @@ class GameSession:
         if self.network and self.network.connected:
             with self.network.lock:
                 remote_players = {pid: dict(data) for pid, data in self.network.other_players.items()}
-        my_pid = self.my_player_id()
+        my_key = str(self.my_player_id())
         steps = 2
         sub_dt = dt / steps
         for arrow in self.arrows:
@@ -5324,7 +5343,7 @@ class GameSession:
             if arrow["life"] <= 0:
                 continue
             is_remote = bool(arrow.get("remote", False))
-            owner_id = arrow.get("owner_id")
+            owner_key = str(arrow.get("owner_id", ""))
             max_range = float(arrow.get("max_range", 20.0))
             for _ in range(steps):
                 if arrow["life"] <= 0:
@@ -5335,19 +5354,19 @@ class GameSession:
                 arrow["y"] += step_dy
                 arrow["traveled"] = arrow.get("traveled", 0.0) + math.hypot(step_dx, step_dy)
                 ax, ay = arrow["x"], arrow["y"]
-                # Strict range & player-distance culling.
+                # Strict range & player-distance culling (never checks water/can_stand).
                 if (arrow["traveled"] >= max_range
                         or math.hypot(ax - self.player.x, ay - self.player.y) > 28.0):
                     arrow["life"] = 0
                     break
-                # Solid building / boss gate / world-edge obstacle collision.
-                if arrow["traveled"] > 0.22 and self.arrow_hits_overworld_obstacle(ax, ay):
+                # Solid tall building / boss gate / world-edge obstacle collision only.
+                if arrow["traveled"] > 0.15 and self.arrow_hits_overworld_obstacle(ax, ay):
                     arrow["life"] = 0
                     self.spawn_colored_burst(ax, ay, ((190, 175, 148), (135, 118, 98)), 4)
                     break
                 hit = False
                 for enemy in self.quest_system.monsters:
-                    if enemy.alive and math.hypot(ax - enemy.x, ay - enemy.y) < .55:
+                    if enemy.alive and math.hypot(ax - enemy.x, ay - (enemy.y - 0.22)) < .60:
                         arrow["life"] = 0
                         hit = True
                         if is_remote:
@@ -5380,7 +5399,7 @@ class GameSession:
                 if hit:
                     break
                 for animal in self.animal_system.animals:
-                    if animal.alive and math.hypot(ax - animal.x, ay - animal.y) < .62:
+                    if animal.alive and math.hypot(ax - animal.x, ay - (animal.y - 0.22)) < .65:
                         arrow["life"] = 0
                         hit = True
                         if is_remote:
@@ -5440,19 +5459,21 @@ class GameSession:
                 if hit:
                     break
                 if is_remote:
-                    # Visual-only termination on players (never deals local damage).
-                    if (arrow["traveled"] > 0.30 and owner_id != my_pid
-                            and math.hypot(ax - self.player.x, ay - self.player.y) < (.9 if self.is_sailing else .58)):
+                    # Visual-only termination on non-shooter players (never self-hits or deals local damage).
+                    local_center_y = self.player.y - (0.0 if self.is_sailing else 0.25)
+                    if (owner_key != my_key
+                            and math.hypot(ax - self.player.x, ay - local_center_y) < (.9 if self.is_sailing else .60)):
                         arrow["life"] = 0
                         self.spawn_impact(ax, ay, 4)
                         break
                     for pid, pdata in remote_players.items():
-                        if (pid == owner_id or pdata.get("boss_active", False)
+                        if (str(pid) == owner_key or pdata.get("boss_active", False)
                                 or pdata.get("zone", "overworld") != "overworld"):
                             continue
-                        r_rad = .9 if pdata.get("sailing", False) else .58
-                        if (arrow["traveled"] > 0.30
-                                and math.hypot(ax - pdata.get("x", -999), ay - pdata.get("y", -999)) < r_rad):
+                        r_sailing = bool(pdata.get("sailing", False))
+                        r_rad = .9 if r_sailing else .60
+                        r_cy = pdata.get("y", -999) - (0.0 if r_sailing else 0.25)
+                        if math.hypot(ax - pdata.get("x", -999), ay - r_cy) < r_rad:
                             arrow["life"] = 0
                             self.spawn_impact(ax, ay, 4)
                             hit = True
@@ -6206,7 +6227,12 @@ class GameSession:
                 self.network_damage_revision = max(
                     self.network_damage_revision, getattr(self.network, 'damage_revision', 0)
                 )
+                self.network_knockback_revision = max(
+                    self.network_knockback_revision, getattr(self.network, 'knockback_revision', 0)
+                )
+                self.network.set_knockback_ack(self.network_knockback_revision)
                 self.player.update(self.network.spawn)
+                self.player_knockback.update(0, 0)
                 self.spawn_island = self.network.spawn_island
                 self.spawn_revision = self.network.spawn_revision
                 self.previous_pos = tuple(self.player)
@@ -6217,6 +6243,25 @@ class GameSession:
                 self.boat_speed = 0.0
                 self.turn_speed = 0.0
                 self.sail_raised = True
+        knockback_applied = False
+        if (self.network and self.network.connected
+                and getattr(self.network, 'knockback_revision', 0) > self.network_knockback_revision):
+            with self.network.lock:
+                kb_rev = int(getattr(self.network, 'knockback_revision', 0))
+                kb_pos = getattr(self.network, 'authoritative_position', None)
+                kb_vel = getattr(self.network, 'knockback_vel', (0.0, 0.0))
+            self.network_knockback_revision = kb_rev
+            self.network.set_knockback_ack(kb_rev)
+            if not self.is_sailing and not self.boss_active:
+                if kb_pos and len(kb_pos) == 2:
+                    self.player.update(kb_pos)
+                if isinstance(kb_vel, (tuple, list)) and len(kb_vel) == 2:
+                    self.player_knockback.update(float(kb_vel[0]), float(kb_vel[1]))
+                self.cancel_charge()
+                self.dash_timer = 0.0
+                self.previous_pos = tuple(self.player)
+                self.net_timer = 0.05
+                knockback_applied = True
         if (self.network and self.network.connected
                 and getattr(self.network, 'combat_revision', 0) > self.network_combat_revision):
             with self.network.lock:
@@ -6238,7 +6283,8 @@ class GameSession:
                 damage_taken = (damage_source.get('damage', old_health - self.health)
                                 if isinstance(damage_source, dict) else (old_health - self.health))
                 source_type = damage_source.get('type') if isinstance(damage_source, dict) else None
-                if source_type not in ('cannonball', 'pirate_ram') and authoritative and not self.is_sailing:
+                if (not knockback_applied and source_type not in ('cannonball', 'pirate_ram')
+                        and authoritative and not self.is_sailing):
                     self.player.update(authoritative)
                 self.damage_cooldown = max(self.damage_cooldown, .45)
                 self.player_hit_flash = .16
@@ -6323,6 +6369,8 @@ class GameSession:
             self.update_naval_combat(dt)
         else:
             self.update_overworld_arrows(dt)
+            if not self.is_sailing:
+                self.apply_player_knockback(dt)
 
         # Camera
         target_cam_x, target_cam_y = get_local_camera(self.player, self.fishing)
