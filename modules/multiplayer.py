@@ -57,6 +57,7 @@ class NetworkClient:
         self.enemy_authority = False
         self.naval_authority = False
         self.defensive_combat = False
+        self.arrow_replication = False
         self.animals = {}
         self.monsters = {}
         self.naval_ships = {}
@@ -65,6 +66,7 @@ class NetworkClient:
         self.world_loot = {}
         self.pickup_events = []
         self.combat_events = []
+        self.arrow_launches = []
         self.riposte_remaining = 0.0
         self.parry_active_server = False
         self.pending_entity_attacks = {}
@@ -72,6 +74,8 @@ class NetworkClient:
         self.next_entity_sequence = 1
         self.pending_combat_actions = {}
         self.next_combat_action_sequence = 1
+        self.pending_arrow_launches = {}
+        self.next_arrow_sequence = 1
         self.treant_progress_supported = False
         self.treant_boss_authority = False
         self.shared_treant_boss = False
@@ -112,10 +116,12 @@ class NetworkClient:
                 self.pending_entity_attacks.clear()
                 self.pending_pickups.clear()
                 self.pending_combat_actions.clear()
+                self.pending_arrow_launches.clear()
                 self.next_sequence = 1
                 self.next_combat_sequence = 1
                 self.next_entity_sequence = 1
                 self.next_combat_action_sequence = 1
+                self.next_arrow_sequence = 1
                 self.pending_treant_actions.clear()
                 self.next_progress_sequence = 1
                 self.resource_states = {}
@@ -147,6 +153,7 @@ class NetworkClient:
                 self.enemy_authority = bool(hello.get('enemy_authority', False))
                 self.naval_authority = bool(hello.get('naval_authority', self.enemy_authority))
                 self.defensive_combat = bool(hello.get('defensive_combat', False))
+                self.arrow_replication = bool(hello.get('arrow_replication', False))
                 self.animals = {a['id']: a for a in hello.get('animals', []) if isinstance(a, dict) and 'id' in a}
                 self.monsters = {m['id']: m for m in hello.get('monsters', []) if isinstance(m, dict) and 'id' in m}
                 naval_data = hello.get('naval', {}) or {}
@@ -159,6 +166,7 @@ class NetworkClient:
                 self.world_loot = {d['id']: d for d in hello.get('world_loot', []) if isinstance(d, dict) and 'id' in d}
                 self.pickup_events = []
                 self.combat_events = []
+                self.arrow_launches = []
                 self.riposte_remaining = 0.0
                 self.parry_active_server = False
                 self.treant_progress_supported = bool(hello.get('treant_progress', False))
@@ -219,13 +227,48 @@ class NetworkClient:
             return False
         return self._queue_treant_action('enter_boss')
 
-    def attack_treant_boss(self, attack_id, kind, combo_step=1, weapon_level=1):
-        if not self.treant_boss_authority or kind not in ('normal', 'crouch', 'dash'):
+    def attack_treant_boss(self, attack_id, kind, combo_step=1, weapon_level=1, impact_pos=None):
+        if not self.treant_boss_authority or kind not in ('normal', 'crouch', 'dash', 'kick', 'charged', 'bow'):
             return False
+        extra = {}
+        if isinstance(impact_pos, (tuple, list)) and len(impact_pos) == 2:
+            extra['impact_pos'] = [round(float(impact_pos[0]), 3), round(float(impact_pos[1]), 3)]
         return self._queue_treant_action(
             'boss_attack', attack_id=str(attack_id), kind=kind,
             combo_step=max(1, min(3, int(combo_step))),
             weapon_level=max(1, min(4, int(weapon_level))),
+            **extra,
+        )
+
+    def launch_arrow(self, arrow_id, zone, x, y, vx, vy, max_range):
+        if not (self.connected and self.resource_sync):
+            return False
+        if not self.arrow_replication:
+            if zone == 'boss_arena' and self.treant_boss_authority:
+                return self.shoot_boss_arrow(x, y, vx, vy)
+            return False
+        with self.lock:
+            sequence = self.next_arrow_sequence
+            self.next_arrow_sequence += 1
+            self.pending_arrow_launches[sequence] = {
+                'seq': sequence,
+                'arrow_id': str(arrow_id)[:48],
+                'zone': str(zone),
+                'x': round(float(x), 3),
+                'y': round(float(y), 3),
+                'vx': round(float(vx), 2),
+                'vy': round(float(vy), 2),
+                'max_range': round(float(max_range), 2),
+            }
+        return True
+
+    def shoot_boss_arrow(self, x, y, vx, vy):
+        if not self.treant_boss_authority:
+            return False
+        return self._queue_treant_action(
+            'boss_arrow',
+            x=round(float(x), 3), y=round(float(y), 3),
+            vx=round(float(vx), 2), vy=round(float(vy), 2),
         )
 
     def retreat_treant_boss(self):
@@ -256,8 +299,8 @@ class NetworkClient:
                 'trade_id': trade_id,
             })
 
-    def pvp_attack(self, target_id, kind, weapon_level=1):
-        if not self.pvp_supported or kind not in ('normal', 'crouch', 'dash', 'bow'):
+    def pvp_attack(self, target_id, kind, weapon_level=1, attack_id=None):
+        if not self.pvp_supported or kind not in ('normal', 'crouch', 'dash', 'kick', 'charged', 'bow'):
             return False
         try:
             target_id = int(target_id)
@@ -266,15 +309,18 @@ class NetworkClient:
         with self.lock:
             sequence = self.next_combat_sequence
             self.next_combat_sequence += 1
-            self.pending_pvp_attacks[sequence] = {
+            req = {
                 'seq': sequence, 'target_id': target_id, 'kind': kind,
                 'weapon_level': max(1, min(4, int(weapon_level))),
             }
+            if attack_id is not None:
+                req['attack_id'] = str(attack_id)[:80]
+            self.pending_pvp_attacks[sequence] = req
         return True
 
     def entity_attack(self, target_id, kind, weapon_level=1, target_type=None,
                       combo_step=1, power=1.0, attack_id=None, meta=None):
-        if kind not in ('normal', 'crouch', 'dash', 'bow'):
+        if kind not in ('normal', 'crouch', 'dash', 'kick', 'charged', 'bow'):
             return False
         if target_type == 'ship':
             if not self.naval_authority:
@@ -355,7 +401,7 @@ class NetworkClient:
                         enemy_authority=self.enemy_authority,
                         harvests=[], captures=[], pvp_attacks=[],
                         entity_attacks=[], pickups=[], treant_actions=[],
-                        combat_actions=[], trade_actions=[],
+                        combat_actions=[], arrow_launches=[], trade_actions=[],
                     )
                 self.outgoing += (json.dumps(payload) + '\n').encode('utf-8')
                 self._flush_outgoing_locked()
@@ -419,6 +465,8 @@ class NetworkClient:
                                                 if active else []),
                                combat_actions=(list(self.pending_combat_actions.values())
                                                if self.in_game else []),
+                               arrow_launches=(list(self.pending_arrow_launches.values())
+                                               if self.in_game else []),
                                trade_actions=actions)
             # Finish a partial packet before scheduling the next position snapshot.
             if not self.outgoing:
@@ -434,7 +482,7 @@ class NetworkClient:
             urgent_reply = (not self.outgoing and
                             bool(self.pending_pvp_attacks or self.pending_entity_attacks
                                  or self.pending_pickups or self.pending_treant_actions
-                                 or self.pending_combat_actions))
+                                 or self.pending_combat_actions or self.pending_arrow_launches))
             if urgent_reply and hasattr(self.client, 'settimeout'):
                 self.client.settimeout(.012)
             try:
@@ -477,6 +525,15 @@ class NetworkClient:
                                 seq: action for seq, action in self.pending_combat_actions.items()
                                 if seq > combat_action_ack
                             }
+                            arrow_ack = response.get('arrow_ack', 0)
+                            self.pending_arrow_launches = {
+                                seq: launch for seq, launch in self.pending_arrow_launches.items()
+                                if seq > arrow_ack
+                            }
+                            if 'arrow_launches' in response and isinstance(response.get('arrow_launches'), list):
+                                self.arrow_launches.extend(response['arrow_launches'])
+                                if len(self.arrow_launches) > 64:
+                                    self.arrow_launches = self.arrow_launches[-64:]
                             if 'combat_events' in response and isinstance(response.get('combat_events'), list):
                                 self.combat_events.extend(response['combat_events'])
                             if 'riposte_remaining' in response:
@@ -574,11 +631,13 @@ class NetworkClient:
             self.pending_pickups.clear()
             self.pending_treant_actions.clear()
             self.pending_combat_actions.clear()
+            self.pending_arrow_launches.clear()
             self.pvp_supported = False
             self.animal_authority = False
             self.enemy_authority = False
             self.naval_authority = False
             self.defensive_combat = False
+            self.arrow_replication = False
             self.animals = {}
             self.monsters = {}
             self.naval_ships = {}
@@ -587,6 +646,7 @@ class NetworkClient:
             self.world_loot = {}
             self.pickup_events = []
             self.combat_events = []
+            self.arrow_launches = []
             self.riposte_remaining = 0.0
             self.parry_active_server = False
             self.last_damage_source = None

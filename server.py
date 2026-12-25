@@ -31,6 +31,10 @@ TICK_RATE = 30.0
 ZONE_OVERWORLD = 'overworld'
 ZONE_BOSS_ARENA = 'boss_arena'
 
+ARROW_LAUNCH_TTL = 1.5
+ARROW_LAUNCH_CAP = 64
+ARROW_OVERWORLD_SYNC_RADIUS = 32.0
+
 STATE_STOPPED = 'stopped'
 STATE_STARTING = 'starting'
 STATE_RUNNING = 'running'
@@ -117,6 +121,7 @@ class GameServer:
         self.combat_events = {}
         self._loot_rng = random.Random(world.seed + 44017)
         self._player_swing_hits = {}
+        self._player_pvp_swing_hits = {}
         self.last_animal_update = time.monotonic()
         self._last_sim_time = time.monotonic()
         self.tick_rate = max(1.0, float(tick_rate))
@@ -131,6 +136,8 @@ class GameServer:
         self.shared_boss_encounter = None
         self.shared_boss_last_update = time.monotonic()
         self.shared_boss_completion_deadline = None
+        self.arrow_launches = []
+        self._next_arrow_seq = 1
         self._entity_attack_handlers = {
             'animal': self._apply_animal_attack,
             'monster': self._apply_monster_attack,
@@ -198,6 +205,11 @@ class GameServer:
         self.update_naval(dt)
         self.update_shared_treant_boss(dt)
         now = time.monotonic()
+        if self.arrow_launches:
+            self.arrow_launches = [
+                a for a in self.arrow_launches
+                if now - a.get('created_at', now) < ARROW_LAUNCH_TTL
+            ]
         if self.world_loot:
             self.world_loot = {
                 uid: drop for uid, drop in self.world_loot.items()
@@ -370,6 +382,8 @@ class GameServer:
             target_id = None
             if attacker_entity is not None and hasattr(attacker_entity, 'stun_timer'):
                 attacker_entity.stun_timer = 1.2
+                if hasattr(attacker_entity, 'aggro_timer'):
+                    attacker_entity.aggro_timer = max(attacker_entity.aggro_timer, 7.5)
                 attacker_entity.attack_timer = 0.0
                 attacker_entity.state = 'stunned'
                 dx = attacker_entity.x - player['x']
@@ -396,9 +410,35 @@ class GameServer:
             return 'dodge'
         return None
 
+    def _on_monster_defeated(self, monster):
+        self.quest_system.monster_defeated(monster)
+        self._spawn_monster_loot(monster)
+
+    def _broadcast_overworld_combat_event(self, x, y, **event):
+        for pid, p in self.players.items():
+            if (p.get('in_game', False) and p.get('zone', ZONE_OVERWORLD) == ZONE_OVERWORLD
+                    and math.hypot(p.get('x', 0.0) - x, p.get('y', 0.0) - y) <= 16.0):
+                self._push_combat_event(pid, **event)
+
     def update_monsters(self, dt):
         can_walk = lambda x, y: can_stand(self.world, x, y, False)
-        self.enemy_ai.step_physics(self.quest_system.monsters, dt, can_walk)
+        physics_events = self.enemy_ai.step_physics(
+            self.quest_system.monsters, dt, can_walk, on_defeat=self._on_monster_defeated
+        )
+        for ev in physics_events:
+            monster = ev['monster']
+            attacker_id = ev.get('attacker')
+            damage = int(ev.get('damage', 1))
+            if attacker_id in self.players:
+                attacker = self.players[attacker_id]
+                attacker['combat_xp'] = attacker.get('combat_xp', 0) + damage
+                attacker['combat_revision'] = attacker.get('combat_revision', 0) + 1
+            self._broadcast_overworld_combat_event(
+                monster.x, monster.y,
+                type=ev['type'], damage=damage,
+                defeated=bool(ev.get('defeated', False)),
+                x=round(monster.x, 3), y=round(monster.y, 3),
+            )
         hits = self.enemy_ai.update_multiplayer(
             dt, self.players, self.quest_system.monsters, self.world.owners, can_walk
         )
@@ -484,8 +524,10 @@ class GameServer:
 
     def monster_snapshot(self):
         return [dict(id=m.id, island_index=m.island_index, kind=m.kind,
-                     x=round(m.x, 3), y=round(m.y, 3), health=m.health,
-                     max_health=m.max_health, alive=m.alive, state=m.state,
+                     x=round(m.x, 3), y=round(m.y, 3),
+                     vx=round(m.vx, 2), vy=round(m.vy, 2),
+                     health=m.health, max_health=m.max_health,
+                     alive=m.alive, state=m.state,
                      attack_timer=round(m.attack_timer, 3),
                      attack_windup=round(m.attack_windup, 3),
                      stun_timer=round(getattr(m, 'stun_timer', 0.0), 3),
@@ -564,19 +606,25 @@ class GameServer:
         if made == 0 and self._loot_rng.random() < .35:
             self._spawn_world_loot('monster-loot', monster.x, monster.y, 'Odun', 1)
 
-    def _consume_entity_attack_cooldown(self, player_id, player, cooldown, attack_id, target_id):
+    def _consume_entity_attack_cooldown(self, player_id, player, cooldown, attack_id, target_id, kind=None):
         now = time.monotonic()
         if attack_id is not None:
             attack_id = str(attack_id)[:80]
             if attack_id == player.get('last_entity_attack_id'):
                 hits = self._player_swing_hits.setdefault(player_id, set())
-                if target_id in hits or len(hits) >= 6:
+                if target_id in hits or len(hits) >= 12:
                     return False
                 hits.add(target_id)
                 return True
-        if now - player.get('last_entity_attack_at', -100.0) < cooldown:
+        if kind == 'kick':
+            cd_key = 'last_kick_at'
+        elif kind == 'bow':
+            cd_key = 'last_bow_at'
+        else:
+            cd_key = 'last_entity_attack_at'
+        if now - player.get(cd_key, -100.0) < cooldown:
             return False
-        player['last_entity_attack_at'] = now
+        player[cd_key] = now
         player['last_entity_attack_id'] = attack_id
         self._player_swing_hits[player_id] = {target_id} if attack_id is not None else set()
         return True
@@ -602,7 +650,7 @@ class GameServer:
             return False
         target_id = str(request.get('target_id', ''))
         kind = request.get('kind')
-        if kind not in ('normal', 'crouch', 'dash', 'bow'):
+        if kind not in ('normal', 'crouch', 'dash', 'kick', 'charged', 'bow'):
             return False
         target_type = self._resolve_entity_target_type(target_id, request.get('target_type'))
         handler = self._entity_attack_handlers.get(target_type)
@@ -625,31 +673,33 @@ class GameServer:
 
     def _apply_animal_attack(self, player_id, player, target_id, kind, weapon_level, combo_step, power, attack_id, request):
         rules = {'normal': (1.85, 1, .18), 'crouch': (2.15, 2, .34),
-                 'dash': (3.25, 3, .42), 'bow': (18.0, 2, .32)}
+                 'dash': (3.25, 3, .42), 'kick': (1.75, 1, .60),
+                 'charged': (2.55, 4, .44), 'bow': (18.0, 2, .32)}
         target = next((a for a in self.animal_system.animals if a.id == target_id), None)
         if target is None or not target.alive or player.get('sailing'):
             return False
         reach, damage, cooldown = rules[kind]
-        damage += weapon_level - 1
+        if kind != 'kick':
+            damage += weapon_level - 1
         if kind == 'bow':
             reach *= 1.0 + .15 * (weapon_level - 1)
             cooldown /= 1.0 + .12 * (weapon_level - 1)
-        else:
+        elif kind != 'kick':
             reach *= 1.0 + .06 * (weapon_level - 1)
             cooldown /= 1.0 + .08 * (weapon_level - 1)
         dx, dy = target.x - player['x'], target.y - player['y']
         distance = math.hypot(dx, dy)
         if distance > reach:
             return False
-        if kind != 'bow':
+        if kind not in ('bow', 'charged'):
             fx, fy = {'up': (0, -1), 'down': (0, 1), 'left': (-1, 0),
                       'right': (1, 0)}.get(player.get('facing'), (0, 1))
             if distance > .001 and (dx / distance) * fx + (dy / distance) * fy < -.12:
                 return False
-        if not self._consume_entity_attack_cooldown(player_id, player, cooldown, attack_id, target_id):
+        if not self._consume_entity_attack_cooldown(player_id, player, cooldown, attack_id, target_id, kind=kind):
             return False
         now = time.monotonic()
-        riposte = (kind != 'bow' and now < player.get('riposte_until', 0.0))
+        riposte = (kind not in ('bow', 'kick') and now < player.get('riposte_until', 0.0))
         if riposte:
             damage *= 2
             player['riposte_until'] = 0.0
@@ -659,11 +709,12 @@ class GameServer:
         player['combat_revision'] = player.get('combat_revision', 0) + 1
         self._push_combat_event(
             player_id, type='hit_dealt', damage=damage,
-            crit=bool(riposte or kind == 'dash' or combo_step == 3),
-            riposte=riposte, x=round(target.x, 3), y=round(target.y, 3),
+            crit=bool(riposte or kind in ('dash', 'charged') or combo_step == 3),
+            riposte=riposte, defeated=(target.health <= 0),
+            x=round(target.x, 3), y=round(target.y, 3),
         )
         if distance > .001:
-            force = .58 if kind == 'dash' else .38
+            force = .95 if kind == 'kick' else (.78 if kind == 'charged' else (.58 if kind == 'dash' else .38))
             nx, ny = target.x + dx / distance * force, target.y + dy / distance * force
             if self.animal_system.suitable_step(
                     target, nx, target.y, lambda x, y: can_stand(self.world, x, y, False)):
@@ -693,16 +744,20 @@ class GameServer:
             base_damage, reach, cooldown = 2, 2.20, .32
         elif kind == 'dash':
             base_damage, reach, cooldown = 3, 3.30, .40
+        elif kind == 'kick':
+            base_damage, reach, cooldown = 1, 2.25, .55
+        elif kind == 'charged':
+            base_damage, reach, cooldown = 4, 2.55, .44
         else:  # bow
             base_damage, reach, cooldown = 2, 20.0, .32
 
-        damage = base_damage + (weapon_level - 1)
+        damage = base_damage if kind == 'kick' else (base_damage + (weapon_level - 1))
         if kind == 'dash':
             damage = max(1, round(damage * power))
         if kind == 'bow':
             reach *= 1.0 + .15 * (weapon_level - 1)
             cooldown /= 1.0 + .12 * (weapon_level - 1)
-        else:
+        elif kind != 'kick':
             reach *= 1.0 + .08 * (weapon_level - 1)
             cooldown /= 1.0 + .08 * (weapon_level - 1)
 
@@ -710,30 +765,51 @@ class GameServer:
         distance = math.hypot(dx, dy)
         if distance > reach:
             return False
-        if kind != 'bow':
-            fx, fy = {'up': (0, -1), 'down': (0, 1), 'left': (-1, 0),
-                      'right': (1, 0)}.get(player.get('facing'), (0, 1))
-            if distance > .001 and (dx / distance) * fx + (dy / distance) * fy < -.25:
+        fx, fy = {'up': (0, -1), 'down': (0, 1), 'left': (-1, 0),
+                  'right': (1, 0)}.get(player.get('facing'), (0, 1))
+        if kind not in ('bow', 'charged'):
+            min_dot = -.45 if kind == 'kick' else -.25
+            if distance > .35 and (dx / distance) * fx + (dy / distance) * fy < min_dot:
                 return False
-        if not self._consume_entity_attack_cooldown(player_id, player, cooldown, attack_id, target_id):
+        if not self._consume_entity_attack_cooldown(player_id, player, cooldown, attack_id, target_id, kind=kind):
             return False
 
         now = time.monotonic()
-        riposte = (kind != 'bow' and now < player.get('riposte_until', 0.0))
+        riposte = (kind not in ('bow', 'kick') and now < player.get('riposte_until', 0.0))
         if riposte:
             damage *= 2
             player['riposte_until'] = 0.0
             player['riposte_active'] = False
         target.health = max(0, target.health - damage)
         target.hit_flash = 0.16
+        if hasattr(target, 'aggro_timer'):
+            target.aggro_timer = max(target.aggro_timer, 7.5)
+        defeated = target.health <= 0
         player['combat_xp'] = player.get('combat_xp', 0) + max(1, damage)
         player['combat_revision'] = player.get('combat_revision', 0) + 1
         self._push_combat_event(
             player_id, type='hit_dealt', damage=damage,
-            crit=bool(riposte or kind == 'dash' or combo_step == 3),
-            riposte=riposte, x=round(target.x, 3), y=round(target.y, 3),
+            crit=bool(riposte or kind in ('dash', 'charged') or combo_step == 3 or (defeated and kind != 'kick')),
+            riposte=riposte, kick=(kind == 'kick'), defeated=defeated,
+            x=round(target.x, 3), y=round(target.y, 3),
         )
-        if kind != 'bow' and distance > .001:
+        if kind == 'kick':
+            kx, ky = fx, fy
+            if distance > 0.05:
+                bx, by = fx * 0.65 + (dx / distance) * 0.35, fy * 0.65 + (dy / distance) * 0.35
+                blen = max(0.001, math.hypot(bx, by))
+                kx, ky = bx / blen, by / blen
+            target.vx, target.vy = kx * 12.8, ky * 12.8
+            target.attack_timer = 0.0
+            target.stun_timer = max(getattr(target, 'stun_timer', 0.0), 0.75)
+            target.state = 'stunned'
+            target.launched_timer = 0.42
+            target.launched_by = player_id
+            target.bowled_ids.clear()
+        elif kind == 'charged' and distance > .001:
+            target.vx = dx / distance * 8.2
+            target.vy = dy / distance * 8.2
+        elif kind != 'bow' and distance > .001:
             kb = 6.5 if (kind == 'dash' or combo_step == 3) else 4.5
             target.vx = dx / distance * kb
             target.vy = dy / distance * kb
@@ -741,8 +817,7 @@ class GameServer:
             target.alive = False
             if not target.death_handled:
                 target.death_handled = True
-                self.quest_system.monster_defeated(target)
-                self._spawn_monster_loot(target)
+                self._on_monster_defeated(target)
         return True
 
     def _apply_ship_attack(self, player_id, player, target_id, kind, weapon_level, combo_step, power, attack_id, request):
@@ -755,14 +830,15 @@ class GameServer:
         damage = 2 + (weapon_level - 1)
         if math.hypot(target.x - player['x'], target.y - player['y']) > reach:
             return False
-        if not self._consume_entity_attack_cooldown(player_id, player, cooldown, attack_id, target_id):
+        if not self._consume_entity_attack_cooldown(player_id, player, cooldown, attack_id, target_id, kind=kind):
             return False
         target.health = max(0, target.health - damage)
         target.hit_flash = 0.16
         player['combat_xp'] = player.get('combat_xp', 0) + max(1, damage)
         player['combat_revision'] = player.get('combat_revision', 0) + 1
         self._push_combat_event(
-            player_id, type='hit_dealt', damage=damage, crit=False, riposte=False,
+            player_id, type='hit_dealt', damage=damage, crit=(target.health <= 0), riposte=False,
+            defeated=(target.health <= 0),
             x=round(target.x, 3), y=round(target.y, 3),
         )
         if target.health <= 0:
@@ -908,6 +984,9 @@ class GameServer:
             self.shared_boss_encounter.cleanup()
         self.shared_boss_encounter = None
         self.shared_boss_completion_deadline = None
+        self.arrow_launches = [
+            a for a in self.arrow_launches if a.get('zone') != ZONE_BOSS_ARENA
+        ]
 
     def _return_player_from_boss(self, player_id, result, reason=None, now=None):
         player = self.players.get(player_id)
@@ -978,11 +1057,120 @@ class GameServer:
             base = (1.30, 1.85, 2)
         elif kind == 'dash':
             base = (2.45, 2.15, 3)
+        elif kind == 'kick':
+            return (1.45, 1.35, 1, 'kick')
+        elif kind == 'charged':
+            range_multiplier = (1.0, 1.06, 1.12, 1.20)[level - 1]
+            radius = 2.30 * range_multiplier
+            return (radius, radius, 3 + level, 'charged')
         else:
             return None
         range_multiplier = (1.0, 1.06, 1.12, 1.20)[level - 1]
         return (base[0] * range_multiplier, base[1] * range_multiplier,
                 base[2] + level - 1, kind)
+
+    def record_arrow_launch(self, player_id, request):
+        """Record a compact arrow launch event for visual replication to nearby peers."""
+        player = self.players.get(player_id)
+        if (player is None or not player.get('in_game', False)
+                or player.get('health', 0) <= 0):
+            return False
+        player_zone = player.get('zone', ZONE_OVERWORLD)
+        zone = request.get('zone', player_zone)
+        if zone not in (ZONE_OVERWORLD, ZONE_BOSS_ARENA) or zone != player_zone:
+            return False
+        if zone == ZONE_BOSS_ARENA:
+            if (self.shared_boss_encounter is None
+                    or not player.get('boss_active')
+                    or self.shared_boss_completion_deadline is not None):
+                return False
+        now = time.monotonic()
+        raw_id = request.get('arrow_id')
+        if raw_id is not None and str(raw_id).strip():
+            arrow_id = f"{player_id}:{str(raw_id).strip()[:48]}"
+        else:
+            arrow_id = f"{player_id}:s{self._next_arrow_seq}"
+            self._next_arrow_seq += 1
+        if any(a.get('arrow_id') == arrow_id for a in self.arrow_launches):
+            return True
+        if now - player.get('last_arrow_launch_at', -100.0) < 0.14:
+            return False
+        try:
+            ax = float(request.get('x', player['x']))
+            ay = float(request.get('y', player['y']))
+            vx = float(request.get('vx', 0.0))
+            vy = float(request.get('vy', 0.0))
+            max_range = float(request.get('max_range', 18.0))
+        except (TypeError, ValueError):
+            return False
+        if not all(math.isfinite(v) for v in (ax, ay, vx, vy, max_range)):
+            return False
+        speed = math.hypot(vx, vy)
+        if speed < 1.0 or speed > 24.0:
+            return False
+        if math.hypot(ax - player.get('x', ax), ay - player.get('y', ay)) > 4.5:
+            return False
+        max_range = max(2.0, min(26.0, max_range))
+        player['last_arrow_launch_at'] = now
+        self.arrow_launches.append({
+            'arrow_id': arrow_id,
+            'owner_id': player_id,
+            'zone': zone,
+            'x': round(ax, 3),
+            'y': round(ay, 3),
+            'vx': round(vx, 2),
+            'vy': round(vy, 2),
+            'max_range': round(max_range, 2),
+            'created_at': now,
+        })
+        self.arrow_launches = [
+            a for a in self.arrow_launches
+            if now - a.get('created_at', now) < ARROW_LAUNCH_TTL
+        ]
+        if len(self.arrow_launches) > ARROW_LAUNCH_CAP:
+            self.arrow_launches = self.arrow_launches[-ARROW_LAUNCH_CAP:]
+        return True
+
+    def arrow_launches_snapshot(self, player_id):
+        """Return compact recent arrow launch events relevant to this recipient's zone/proximity."""
+        player = self.players.get(player_id)
+        if player is None or not player.get('in_game', False):
+            return []
+        now = time.monotonic()
+        if self.arrow_launches:
+            self.arrow_launches = [
+                a for a in self.arrow_launches
+                if now - a.get('created_at', now) < ARROW_LAUNCH_TTL
+            ]
+        if not self.arrow_launches:
+            return []
+        zone = player.get('zone', ZONE_OVERWORLD)
+        px, py = float(player.get('x', 0.0)), float(player.get('y', 0.0))
+        out = []
+        for a in self.arrow_launches:
+            if a.get('owner_id') == player_id or a.get('zone') != zone:
+                continue
+            if zone == ZONE_OVERWORLD:
+                if math.hypot(a['x'] - px, a['y'] - py) > ARROW_OVERWORLD_SYNC_RADIUS:
+                    continue
+            out.append({
+                'arrow_id': a['arrow_id'],
+                'owner_id': a['owner_id'],
+                'zone': a['zone'],
+                'x': a['x'],
+                'y': a['y'],
+                'vx': a['vx'],
+                'vy': a['vy'],
+                'max_range': a['max_range'],
+            })
+        return out
+
+    def record_boss_arrow(self, player_id, request):
+        """Legacy compatibility wrapper routing boss_arrow into unified arrow_launches."""
+        compat = dict(request)
+        compat['zone'] = ZONE_BOSS_ARENA
+        compat.setdefault('max_range', 22.0)
+        return self.record_arrow_launch(player_id, compat)
 
     def apply_treant_boss_attack(self, player_id, request):
         """Derive hitbox and damage server-side; client damage/hitboxes are ignored."""
@@ -994,32 +1182,73 @@ class GameServer:
                 or player.get('zone') != ZONE_BOSS_ARENA or not player.get('boss_active')
                 or player.get('health', 0) <= 0
                 or self.shared_boss_completion_deadline is not None
-                or kind not in ('normal', 'crouch', 'dash')
+                or kind not in ('normal', 'crouch', 'dash', 'kick', 'charged', 'bow')
                 or encounter.get_result() != EncounterResult.IN_PROGRESS):
             return False
         now = time.monotonic()
-        cooldown = {'normal': .16, 'crouch': .34, 'dash': 3.0}[kind]
+        supplied_id = str(request.get('attack_id', request.get('seq', 0)))[:80]
+        attack_id = f"net:{player_id}:{supplied_id}"
+
+        if kind == 'bow':
+            try:
+                bow_level = max(1, min(4, int(request.get('weapon_level', 1))))
+            except (TypeError, ValueError):
+                bow_level = 1
+            bow_cd = 0.28 / (1.0 + 0.10 * (bow_level - 1))
+            if now - player.get('last_boss_bow_at', -100.0) < bow_cd:
+                return False
+            if math.hypot(player['x'] - encounter.boss_x, player['y'] - encounter.boss_y) > 22.0:
+                return False
+            hb = encounter.boss_hitbox
+            bcx, bcy = hb.center
+            impact = request.get('impact_pos')
+            if isinstance(impact, (list, tuple)) and len(impact) == 2:
+                try:
+                    ix, iy = float(impact[0]), float(impact[1])
+                except (TypeError, ValueError):
+                    return False
+                if not (math.isfinite(ix) and math.isfinite(iy)):
+                    return False
+                if math.hypot(ix - bcx, iy - bcy) > max(hb.width, hb.height) + 1.35:
+                    return False
+            damage = 2 + (bow_level - 1)
+            accepted = encounter.register_player_attack(
+                PlayerAttack(attack_id, str(player_id), bcx - 0.35, bcy - 0.35, 0.7, 0.7, damage)
+            )
+            if accepted:
+                player['last_boss_bow_at'] = now
+                self._push_combat_event(
+                    player_id, type='hit_dealt', damage=damage,
+                    crit=False, riposte=False, zone=ZONE_BOSS_ARENA,
+                    x=round(encounter.boss_x, 3), y=round(encounter.boss_y - 0.7, 3),
+                )
+            return accepted
+
+        cooldown = {'normal': .16, 'crouch': .34, 'dash': 1.2, 'kick': .60, 'charged': .44}[kind]
         if now - player.get('last_boss_attack_at', -100.0) < cooldown:
             return False
         combo = (min(3, player.get('boss_combo_step', 0) + 1)
                  if kind == 'normal' and now - player.get('last_boss_attack_at', -100.0) <= .65
                  else 1)
-        # Weapon upgrades are not yet server-owned. Stay at the trusted baseline
-        # online instead of accepting a client-claimed level or arbitrary damage.
-        profile = self._boss_attack_profile(kind, combo, player.get('sword_level', 1))
+        try:
+            weapon_level = max(1, min(4, int(request.get('weapon_level', player.get('sword_level', 1)))))
+        except (TypeError, ValueError):
+            weapon_level = player.get('sword_level', 1)
+        profile = self._boss_attack_profile(kind, combo, weapon_level)
         reach, width, damage, kind = profile
-        riposte = now < player.get('riposte_until', 0.0)
+        riposte = (kind != 'kick' and now < player.get('riposte_until', 0.0))
         if riposte:
             damage *= 2
-        facing = {'up': (0, -1), 'down': (0, 1), 'left': (-1, 0), 'right': (1, 0)}
-        dx, dy = facing.get(player.get('facing'), (0, 1))
-        cx, cy = player['x'] + dx * reach * .65, player['y'] + dy * reach * .65
-        if dx:
-            x, y, hit_w, hit_h = cx - reach / 2, cy - width / 2, reach, width
+        if kind == 'charged':
+            x, y, hit_w, hit_h = player['x'] - reach, player['y'] - reach, reach * 2, reach * 2
         else:
-            x, y, hit_w, hit_h = cx - width / 2, cy - reach / 2, width, reach
-        supplied_id = str(request.get('attack_id', request.get('seq', 0)))[:80]
-        attack_id = f"net:{player_id}:{supplied_id}"
+            facing = {'up': (0, -1), 'down': (0, 1), 'left': (-1, 0), 'right': (1, 0)}
+            dx, dy = facing.get(player.get('facing'), (0, 1))
+            cx, cy = player['x'] + dx * reach * .65, player['y'] + dy * reach * .65
+            if dx:
+                x, y, hit_w, hit_h = cx - reach / 2, cy - width / 2, reach, width
+            else:
+                x, y, hit_w, hit_h = cx - width / 2, cy - reach / 2, width, reach
         accepted = encounter.register_player_attack(
             PlayerAttack(attack_id, str(player_id), x, y, hit_w, hit_h, damage)
         )
@@ -1031,7 +1260,7 @@ class GameServer:
             player['boss_combo_step'] = combo if kind == 'normal' else 0
             self._push_combat_event(
                 player_id, type='hit_dealt', damage=damage,
-                crit=bool(riposte or kind == 'dash' or combo == 3),
+                crit=bool(riposte or kind in ('dash', 'charged') or combo == 3),
                 riposte=riposte, zone=ZONE_BOSS_ARENA,
                 x=round(encounter.boss_x, 3), y=round(encounter.boss_y - 0.7, 3),
             )
@@ -1192,6 +1421,7 @@ class GameServer:
             boss_result=player.get('boss_result', EncounterResult.IN_PROGRESS.value),
             boss_exit_reason=player.get('boss_exit_reason'),
             boss=(encounter.get_state_snapshot() if encounter is not None else None),
+            boss_arrows=[],
             player_position=[player.get('x', 0), player.get('y', 0)],
             damage_revision=player.get('damage_revision', 0),
             health=player.get('health', 8),
@@ -1219,6 +1449,8 @@ class GameServer:
             'normal': (1.85, 1, .18),
             'crouch': (2.15, 2, .34),
             'dash': (3.25, 3, .42),
+            'kick': (1.75, 1, .60),
+            'charged': (2.55, 4, .44),
             'bow': (8.5, 2, .32),
         }
         if (attacker is None or target is None or target_id == attacker_id or kind not in rules
@@ -1233,11 +1465,12 @@ class GameServer:
             weapon_level = max(1, min(4, int(request.get('weapon_level', 1))))
         except (TypeError, ValueError):
             weapon_level = 1
-        damage += weapon_level - 1
+        if kind != 'kick':
+            damage += weapon_level - 1
         if kind == 'bow':
             reach *= 1.0 + .15 * (weapon_level - 1)
             cooldown /= 1.0 + .12 * (weapon_level - 1)
-        else:
+        elif kind != 'kick':
             reach *= 1.0 + .06 * (weapon_level - 1)
             cooldown /= 1.0 + .08 * (weapon_level - 1)
         # A sailor cannot perform a grounded sword attack.  The target's last
@@ -1249,7 +1482,7 @@ class GameServer:
             return False
         if math.hypot(attacker['x'] - target['x'], attacker['y'] - target['y']) > reach:
             return False
-        if kind != 'bow':
+        if kind not in ('bow', 'charged'):
             facing = {'up': (0, -1), 'down': (0, 1), 'left': (-1, 0), 'right': (1, 0)}
             fx, fy = facing.get(attacker.get('facing'), (0, 1))
             dx, dy = target['x'] - attacker['x'], target['y'] - attacker['y']
@@ -1257,17 +1490,30 @@ class GameServer:
             if (dx / distance) * fx + (dy / distance) * fy < -.12:
                 return False
         now = time.monotonic()
-        if now - attacker.get('last_attack_at', -100.0) < cooldown:
+        attack_id = request.get('attack_id')
+        same_swing = False
+        if attack_id is not None:
+            attack_id = str(attack_id)[:80]
+            if attack_id == attacker.get('last_pvp_attack_id'):
+                seen = self._player_pvp_swing_hits.setdefault(attacker_id, set())
+                if target_id in seen or len(seen) >= 8:
+                    return False
+                seen.add(target_id)
+                same_swing = True
+        if not same_swing and now - attacker.get('last_attack_at', -100.0) < cooldown:
             return False
         if now < target.get('invulnerable_until', 0.0):
             return False
-        attacker['last_attack_at'] = now
+        if not same_swing:
+            attacker['last_attack_at'] = now
+            attacker['last_pvp_attack_id'] = attack_id
+            self._player_pvp_swing_hits[attacker_id] = {target_id} if attack_id is not None else set()
         defense = self._check_player_defense(
             target_id, target, now, allow_parry=(kind != 'bow'), attack_source='pvp',
         )
         if defense is not None:
             return True
-        riposte = (kind != 'bow' and now < attacker.get('riposte_until', 0.0))
+        riposte = (kind not in ('bow', 'kick') and now < attacker.get('riposte_until', 0.0))
         if riposte:
             damage *= 2
             attacker['riposte_until'] = 0.0
@@ -1281,18 +1527,21 @@ class GameServer:
         attacker['combat_revision'] = attacker.get('combat_revision', 0) + 1
         self._push_combat_event(
             attacker_id, type='hit_dealt', damage=damage,
-            crit=bool(riposte or kind == 'dash'), riposte=riposte,
+            crit=bool(riposte or kind in ('dash', 'charged')), riposte=riposte,
             x=round(target['x'], 3), y=round(target['y'], 3),
         )
         if kind != 'bow':
             dx, dy = target['x'] - attacker['x'], target['y'] - attacker['y']
             distance = max(.001, math.hypot(dx, dy))
-            force = .52 if kind == 'dash' else .34
-            nx, ny = target['x'] + dx / distance * force, target['y'] + dy / distance * force
-            if can_stand(self.world, nx, target['y'], False):
-                target['x'] = nx
-            if can_stand(self.world, target['x'], ny, False):
-                target['y'] = ny
+            force = 1.15 if kind == 'kick' else (.85 if kind == 'charged' else (.52 if kind == 'dash' else .34))
+            steps = 5 if force > 0.6 else 1
+            step_x, step_y = (dx / distance) * (force / steps), (dy / distance) * (force / steps)
+            for _ in range(steps):
+                nx, ny = target['x'] + step_x, target['y'] + step_y
+                if can_stand(self.world, nx, target['y'], False):
+                    target['x'] = nx
+                if can_stand(self.world, target['x'], ny, False):
+                    target['y'] = ny
         if target['health'] <= 0:
             attacker['kills'] = attacker.get('kills', 0) + 1
             target['deaths'] = target.get('deaths', 0) + 1
@@ -1323,12 +1572,17 @@ class GameServer:
                                            attack_kind=None,
                                            attack_timer=0.0, combo_step=0,
                                            last_entity_attack_at=-100.0,
+                                           last_kick_at=-100.0,
+                                           last_bow_at=-100.0,
+                                           last_arrow_launch_at=-100.0,
                                            last_entity_attack_id=None,
                                            zone=ZONE_OVERWORLD,
                                            boss_active=False,
                                            boss_result=EncounterResult.IN_PROGRESS.value,
                                            boss_exit_reason=None,
                                            last_boss_attack_at=-100.0,
+                                           last_boss_bow_at=-100.0,
+                                           last_pvp_attack_id=None,
                                            last_boss_move_at=time.monotonic(),
                                            boss_combo_step=0, sword_level=1)
         last_sequence = 0
@@ -1336,6 +1590,7 @@ class GameServer:
         last_entity_sequence = 0
         last_progress_sequence = 0
         last_combat_action_sequence = 0
+        last_arrow_sequence = 0
         last_animal_snapshot_at = 0.0
         try:
             if stop_event is not None:
@@ -1343,7 +1598,7 @@ class GameServer:
             with self.lock:
                 hello = dict(id=player_id, seed=self.world.seed, world_version=WORLD_VERSION, resources=True,
                              pvp=True, animal_authority=True, enemy_authority=True, naval_authority=True,
-                             defensive_combat=True,
+                             defensive_combat=True, arrow_replication=True,
                              treant_progress=True, treant_boss_authority=True, shared_treant_boss=True,
                              islands={str(k): v for k, v in self.island_owners.items()}, winner=self.winner,
                              inflation=self.get_inflation(), capture_count=self.capture_count,
@@ -1459,7 +1714,8 @@ class GameServer:
                         if player.get('zone') == ZONE_BOSS_ARENA:
                             player['sailing'] = False
                         attack_kind = update.get('attack_kind')
-                        player['attack_kind'] = attack_kind if attack_kind in ('normal', 'crouch', 'dash') else None
+                        player['attack_kind'] = (attack_kind if attack_kind in ('normal', 'crouch', 'dash', 'kick', 'charged')
+                                                 else None)
                         attack_timer = update.get('attack_timer', 0.0)
                         player['attack_timer'] = (max(0.0, min(1.0, attack_timer))
                                                   if isinstance(attack_timer, (int, float)) else 0.0)
@@ -1489,6 +1745,13 @@ class GameServer:
                                 if isinstance(seq, int) and seq > last_combat_action_sequence:
                                     self.apply_combat_action(player_id, request)
                                     last_combat_action_sequence = seq
+                            for request in update.get('arrow_launches', []):
+                                if not isinstance(request, dict):
+                                    continue
+                                seq = request.get('seq', 0)
+                                if isinstance(seq, int) and seq > last_arrow_sequence:
+                                    self.record_arrow_launch(player_id, request)
+                                    last_arrow_sequence = seq
                             for request in update.get('treant_actions', []):
                                 if not isinstance(request, dict):
                                     continue
@@ -1503,6 +1766,8 @@ class GameServer:
                                         self.start_treant_boss(player_id)
                                     elif action == 'boss_attack':
                                         self.apply_treant_boss_attack(player_id, request)
+                                    elif action == 'boss_arrow':
+                                        self.record_boss_arrow(player_id, request)
                                     elif action == 'retreat_boss':
                                         self.retreat_treant_boss(player_id)
                                     ran_treant_action = True
@@ -1572,6 +1837,8 @@ class GameServer:
                                          entity_ack=last_entity_sequence,
                                          progress_ack=last_progress_sequence,
                                          combat_action_ack=last_combat_action_sequence,
+                                         arrow_ack=last_arrow_sequence,
+                                         arrow_launches=self.arrow_launches_snapshot(player_id),
                                          combat_events=self.combat_events.pop(player_id, []),
                                          parry_active=player['parry_active'],
                                          riposte_remaining=round(max(0.0, player.get('riposte_until', 0.0) - now_resp), 3),
@@ -1608,6 +1875,7 @@ class GameServer:
                 self.players.pop(player_id, None)
                 self.spawn_islands.pop(player_id, None)
                 self._player_swing_hits.pop(player_id, None)
+                self._player_pvp_swing_hits.pop(player_id, None)
                 self.pickup_events.pop(player_id, None)
                 self.combat_events.pop(player_id, None)
                 if self.shared_boss_encounter is not None and not self._boss_arena_players():

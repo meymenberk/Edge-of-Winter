@@ -61,6 +61,10 @@ class Monster:
     attack_windup: float = 0.48
     attack_cooldown: float = 0.0
     stun_timer: float = 0.0
+    aggro_timer: float = 0.0
+    launched_timer: float = 0.0
+    launched_by: object = None
+    bowled_ids: set = field(default_factory=set)
     state: str = "idle"
     home_x: float = None
     home_y: float = None
@@ -330,13 +334,15 @@ class QuestSystem:
             quest = Quest(npc.quest_id, idx, npc.id, enemy_kind, 3, {})
             self.quests[quest.id] = quest
             made = 0
-            for _ in range(100):
+            for attempt in range(160):
                 angle = rng.random() * math.tau
                 radius = rng.uniform(5.0, max(6.0, min(island.rx, island.ry) * 0.65))
                 x, y = island.x + math.cos(angle) * radius, island.y + math.sin(angle) * radius
                 tx, ty = int(x), int(y)
+                walkable = (can_stand(world, x, y, False) if attempt < 130
+                            else (tx, ty) not in world.buildings)
                 if (0 <= ty < len(world.owners) and 0 <= tx < len(world.owners[0])
-                        and world.owners[ty][tx] == idx and (tx, ty) not in world.buildings):
+                        and world.owners[ty][tx] == idx and walkable):
                     stats = {
                         "wolf": (5, 1.95, 1, 13.0, .38),
                         "pirate": (7, 1.55, 2, 14.0, .48),
@@ -439,6 +445,8 @@ class CombatSystem:
         "normal": {"duration": 0.30, "active": (0.07, 0.20), "reach": 1.45, "width": 1.15, "damage": 1},
         "crouch": {"duration": 0.44, "active": (0.10, 0.33), "reach": 1.30, "width": 1.85, "damage": 2},
         "dash": {"duration": 0.48, "active": (0.04, 0.32), "reach": 2.45, "width": 2.15, "damage": 3},
+        "kick": {"duration": 0.28, "active": (0.04, 0.16), "reach": 1.45, "width": 1.35, "damage": 1},
+        "charged": {"duration": 0.44, "active": (0.04, 0.28), "reach": 2.30, "width": 2.30, "damage": 4, "circular": True},
     }
     NORMAL_COMBO = (
         {"duration": .30, "active": (.07, .20), "reach": 1.45, "width": 1.15, "damage": 1},
@@ -461,7 +469,9 @@ class CombatSystem:
         self.range_multiplier = 1.0
         self.attack_speed_multiplier = 1.0
         self.attack_power = 1.0
+        self.swing_serial = 0
         self.on_attack = None
+        self.last_physics_events = []
 
     def configure_weapon(self, damage_bonus=0, range_multiplier=1.0,
                          attack_speed_multiplier=1.0):
@@ -477,11 +487,24 @@ class CombatSystem:
     def start_attack(self, kind="normal", power=1.0):
         kind = kind if kind in self.ATTACKS else "normal"
         if self.attacking:
-            self.queued_kind = kind
-            return False
+            if kind in ("kick", "charged"):
+                # Allow responsive kick/charged release to take over cleanly if near end.
+                if self.timer < self.attack_profile()["duration"] * 0.65:
+                    self.queued_kind = kind
+                    return False
+            else:
+                self.queued_kind = kind
+                return False
         self.state, self.attack_kind, self.timer = "attacking", kind, 0.0
+        self.swing_serial += 1
         self.attack_power = max(.1, min(1.0, float(power))) if kind == "dash" else 1.0
         if kind == "dash":
+            self.combo_step = 3
+            self.lunge_pending = 0.0
+        elif kind == "kick":
+            self.combo_step = 1
+            self.lunge_pending = 0.22
+        elif kind == "charged":
             self.combo_step = 3
             self.lunge_pending = 0.0
         else:
@@ -502,18 +525,31 @@ class CombatSystem:
             base = self.NORMAL_COMBO[max(0, min(2, self.combo_step - 1))]
         else:
             base = self.ATTACKS[self.attack_kind]
-        speed = self.attack_speed_multiplier
+        speed = 1.0 if self.attack_kind == "kick" else self.attack_speed_multiplier
         power = self.attack_power if self.attack_kind == "dash" else 1.0
+        circular = bool(base.get("circular", False))
+        if self.attack_kind == "kick":
+            damage = base["damage"]
+            reach = base["reach"]
+            width = base["width"]
+        else:
+            damage = max(1, round((base["damage"] + self.damage_bonus) * power))
+            reach = base["reach"] * self.range_multiplier * (.55 + .45 * power)
+            width = base["width"] * self.range_multiplier * (.7 + .3 * power)
         return {
             "duration": base["duration"] / speed,
             "active": (base["active"][0] / speed, base["active"][1] / speed),
-            "reach": base["reach"] * self.range_multiplier * (.55 + .45 * power),
-            "width": base["width"] * self.range_multiplier * (.7 + .3 * power),
-            "damage": max(1, round((base["damage"] + self.damage_bonus) * power)),
+            "reach": reach,
+            "width": width,
+            "damage": damage,
+            "circular": circular,
         }
 
     def hitbox(self, position, facing):
         attack = self.attack_profile()
+        if attack.get("circular"):
+            radius = attack["reach"]
+            return (position.x - radius, position.y - radius, radius * 2, radius * 2)
         dx, dy = FACING_VECTORS.get(facing, (0.0, 1.0))
         cx = position.x + dx * attack["reach"] * 0.65
         cy = position.y + dy * attack["reach"] * 0.65
@@ -523,7 +559,15 @@ class CombatSystem:
         return (cx - attack["width"] / 2, cy - attack["reach"] / 2,
                 attack["width"], attack["reach"])
 
-    def update(self, dt, position, facing, monsters, on_defeat, can_move=None, damage_multiplier=1.0):
+    def hits_point(self, position, facing, tx, ty):
+        attack = self.attack_profile()
+        if attack.get("circular"):
+            return math.hypot(tx - position.x, ty - position.y) <= attack["reach"]
+        x, y, w, h = self.hitbox(position, facing)
+        return x <= tx <= x + w and y <= ty <= y + h
+
+    def update(self, dt, position, facing, monsters, on_defeat, can_move=None, damage_multiplier=1.0,
+               attacker_id=0):
         dt = max(0.0, dt)
         self.hit_stop = max(0.0, self.hit_stop - dt)
         self.impact_pulse = max(0.0, self.impact_pulse - dt)
@@ -535,38 +579,73 @@ class CombatSystem:
                 return can_move(x, y, entity)
             except TypeError:
                 return can_move(x, y)
-        for monster in monsters:
-            monster.hit_flash = max(0.0, monster.hit_flash - dt)
-            if monster.alive and (abs(monster.vx) + abs(monster.vy)) > .01:
-                next_x, next_y = monster.x + monster.vx * dt, monster.y + monster.vy * dt
-                if movement_allowed(monster, next_x, monster.y):
-                    monster.x = next_x
+        land_monsters = [m for m in monsters if hasattr(m, "launched_timer")]
+        other_entities = [m for m in monsters if not hasattr(m, "launched_timer")]
+        self.last_physics_events = EnemyAISystem.step_physics(
+            land_monsters, dt,
+            can_move=(lambda x, y, m=None: movement_allowed(m, x, y)) if can_move is not None else None,
+            on_defeat=on_defeat,
+        )
+        for entity in other_entities:
+            entity.hit_flash = max(0.0, entity.hit_flash - dt)
+            if entity.alive and (abs(entity.vx) + abs(entity.vy)) > .01:
+                next_x, next_y = entity.x + entity.vx * dt, entity.y + entity.vy * dt
+                if movement_allowed(entity, next_x, entity.y):
+                    entity.x = next_x
                 else:
-                    monster.vx = 0.0
-                if movement_allowed(monster, monster.x, next_y):
-                    monster.y = next_y
+                    entity.vx = 0.0
+                if movement_allowed(entity, entity.x, next_y):
+                    entity.y = next_y
                 else:
-                    monster.vy = 0.0
-            monster.vx *= max(0.0, 1.0 - 8.0 * dt)
-            monster.vy *= max(0.0, 1.0 - 8.0 * dt)
+                    entity.vy = 0.0
+            entity.vx *= max(0.0, 1.0 - 8.0 * dt)
+            entity.vy *= max(0.0, 1.0 - 8.0 * dt)
         if not self.attacking or self.hit_stop > 0:
             return []
         self.timer += dt
         attack = self.attack_profile()
         hits = []
         if attack["active"][0] <= self.timer <= attack["active"][1]:
-            x, y, w, h = self.hitbox(position, facing)
             dx, dy = FACING_VECTORS.get(facing, (0.0, 1.0))
-            hit_damage = max(1, round(attack["damage"] * max(0.1, float(damage_multiplier))))
+            is_kick = self.attack_kind == "kick"
+            is_charged = self.attack_kind == "charged"
+            mult = 1.0 if is_kick else max(0.1, float(damage_multiplier))
+            hit_damage = max(1, round(attack["damage"] * mult))
             for monster in monsters:
                 if (monster.alive and monster.id not in self.hit_targets
-                        and x <= monster.x <= x + w and y <= monster.y <= y + h):
+                        and self.hits_point(position, facing, monster.x, monster.y)):
                     self.hit_targets.add(monster.id)
                     monster.health -= hit_damage
                     monster.hit_flash = 0.16
-                    knockback = 6.5 if self.combo_step == 3 else 4.5
-                    monster.vx, monster.vy = dx * knockback, dy * knockback
-                    self.hit_stop = 0.055 if self.combo_step == 3 else 0.038
+                    if hasattr(monster, "aggro_timer"):
+                        monster.aggro_timer = max(monster.aggro_timer, 7.5)
+                    if is_kick:
+                        kx, ky = dx, dy
+                        rel_x, rel_y = monster.x - position.x, monster.y - position.y
+                        rel_len = math.hypot(rel_x, rel_y)
+                        if rel_len > 0.05:
+                            # Blend facing with relative angle for natural kick trajectory.
+                            bx, by = dx * 0.65 + (rel_x / rel_len) * 0.35, dy * 0.65 + (rel_y / rel_len) * 0.35
+                            blen = max(0.001, math.hypot(bx, by))
+                            kx, ky = bx / blen, by / blen
+                        monster.vx, monster.vy = kx * 12.8, ky * 12.8
+                        if hasattr(monster, "stun_timer"):
+                            monster.attack_timer = 0.0
+                            monster.stun_timer = max(monster.stun_timer, 0.75)
+                            monster.state = "stunned"
+                            monster.launched_timer = 0.42
+                            monster.launched_by = attacker_id
+                            monster.bowled_ids.clear()
+                        self.hit_stop = 0.045
+                    elif is_charged:
+                        rel_x, rel_y = monster.x - position.x, monster.y - position.y
+                        rel_len = max(0.001, math.hypot(rel_x, rel_y))
+                        monster.vx, monster.vy = (rel_x / rel_len) * 8.2, (rel_y / rel_len) * 8.2
+                        self.hit_stop = 0.055
+                    else:
+                        knockback = 6.5 if self.combo_step == 3 else 4.5
+                        monster.vx, monster.vy = dx * knockback, dy * knockback
+                        self.hit_stop = 0.055 if self.combo_step == 3 else 0.038
                     self.impact_pulse = .16
                     defeated = monster.health <= 0
                     hits.append((monster, hit_damage, defeated))
@@ -587,24 +666,153 @@ class EnemyAISystem:
     """Type-aware pursuit, flanking, pack separation and telegraphed attacks."""
 
     @staticmethod
-    def step_physics(monsters, dt, can_move=None):
-        """Decay hit flashes and integrate monster knockback/lunge velocities."""
-        dt = max(0.0, dt)
+    def step_physics(monsters, dt, can_move=None, on_defeat=None):
+        """Decay hit flashes, substep knockback cleanly, and resolve wall-slam & bowling impacts."""
+        dt = min(0.05, max(0.0, float(dt)))
+        events = []
+        def allowed(entity, x, y):
+            if not (math.isfinite(x) and math.isfinite(y)):
+                return False
+            if can_move is None:
+                return True
+            try:
+                return can_move(x, y, entity)
+            except TypeError:
+                return can_move(x, y)
+
         for monster in monsters:
             monster.hit_flash = max(0.0, monster.hit_flash - dt)
-            if monster.alive and (abs(monster.vx) + abs(monster.vy)) > .01:
-                next_x = monster.x + monster.vx * dt
-                next_y = monster.y + monster.vy * dt
-                if can_move is None or can_move(next_x, monster.y):
-                    monster.x = next_x
-                else:
+            if not (math.isfinite(monster.x) and math.isfinite(monster.y)):
+                monster.x = float(monster.home_x or 0.0)
+                monster.y = float(monster.home_y or 0.0)
+                monster.vx = 0.0
+                monster.vy = 0.0
+            if not (math.isfinite(monster.vx) and math.isfinite(monster.vy)):
+                monster.vx = 0.0
+                monster.vy = 0.0
+            has_velocity = (abs(monster.vx) + abs(monster.vy)) > .01
+            if monster.alive and has_velocity and dt > 0.0:
+                speed = math.hypot(monster.vx, monster.vy)
+                steps = max(1, min(16, int(math.ceil(speed * dt / 0.10))))
+                sub_dt = dt / steps
+                started_valid = allowed(monster, monster.x, monster.y)
+                for _ in range(steps):
+                    if not monster.alive:
+                        break
+                    launched = getattr(monster, "launched_timer", 0.0) > 0.0
+                    if launched:
+                        monster.launched_timer = max(0.0, monster.launched_timer - sub_dt)
+                    step_x = monster.x + monster.vx * sub_dt
+                    step_y = monster.y + monster.vy * sub_dt
+                    blocked_impact = 0.0
+                    if allowed(monster, step_x, monster.y):
+                        monster.x = step_x
+                    else:
+                        if launched and started_valid:
+                            blocked_impact = max(blocked_impact, abs(monster.vx))
+                        monster.vx = 0.0
+                    if allowed(monster, monster.x, step_y):
+                        monster.y = step_y
+                    else:
+                        if launched and started_valid:
+                            blocked_impact = max(blocked_impact, abs(monster.vy))
+                        monster.vy = 0.0
+                    if not started_valid and allowed(monster, monster.x, monster.y):
+                        started_valid = True
+
+                    if launched and blocked_impact >= 3.0:
+                        attacker = getattr(monster, "launched_by", None)
+                        monster.health = max(0, monster.health - 2)
+                        monster.hit_flash = 0.22
+                        monster.stun_timer = max(0.0, getattr(monster, "stun_timer", 0.0)) + 0.60
+                        if hasattr(monster, "aggro_timer"):
+                            monster.aggro_timer = max(monster.aggro_timer, 7.5)
+                        monster.attack_timer = 0.0
+                        monster.state = "stunned"
+                        monster.vx = 0.0
+                        monster.vy = 0.0
+                        monster.launched_timer = 0.0
+                        monster.launched_by = None
+                        monster.bowled_ids.clear()
+                        defeated = monster.health <= 0
+                        if defeated:
+                            monster.alive = False
+                            if not getattr(monster, "death_handled", False):
+                                monster.death_handled = True
+                                if callable(on_defeat):
+                                    on_defeat(monster)
+                        events.append({
+                            "type": "wall_slam",
+                            "monster": monster,
+                            "damage": 2,
+                            "defeated": defeated,
+                            "attacker": attacker,
+                        })
+                        break
+
+                    cur_speed = math.hypot(monster.vx, monster.vy)
+                    if launched and monster.alive and cur_speed >= 2.8:
+                        nx, ny = monster.vx / cur_speed, monster.vy / cur_speed
+                        attacker = getattr(monster, "launched_by", None)
+                        for other in monsters:
+                            if (other is monster or not other.alive
+                                    or other.island_index != monster.island_index
+                                    or other.id in monster.bowled_ids):
+                                continue
+                            if math.hypot(other.x - monster.x, other.y - monster.y) <= 0.78:
+                                monster.bowled_ids.add(other.id)
+                                other.health = max(0, other.health - 1)
+                                other.hit_flash = 0.18
+                                other.stun_timer = max(getattr(other, "stun_timer", 0.0), 0.65)
+                                if hasattr(other, "aggro_timer"):
+                                    other.aggro_timer = max(other.aggro_timer, 7.5)
+                                other.attack_timer = 0.0
+                                other.state = "stunned"
+                                other.vx = nx * 6.5
+                                other.vy = ny * 6.5
+                                monster.vx *= 0.65
+                                monster.vy *= 0.65
+                                other_defeated = other.health <= 0
+                                if other_defeated:
+                                    other.alive = False
+                                    if not getattr(other, "death_handled", False):
+                                        other.death_handled = True
+                                        if callable(on_defeat):
+                                            on_defeat(other)
+                                events.append({
+                                    "type": "bowling",
+                                    "monster": other,
+                                    "source": monster,
+                                    "damage": 1,
+                                    "defeated": other_defeated,
+                                    "attacker": attacker,
+                                })
+
+                    drag = 4.2 if getattr(monster, "launched_timer", 0.0) > 0.0 else 8.0
+                    decay = math.exp(-drag * sub_dt)
+                    monster.vx *= decay
+                    monster.vy *= decay
+                    if (abs(monster.vx) + abs(monster.vy)) <= .01:
+                        monster.vx = 0.0
+                        monster.vy = 0.0
+                        break
+            else:
+                if getattr(monster, "launched_timer", 0.0) > 0.0:
+                    monster.launched_timer = max(0.0, monster.launched_timer - dt)
+                if not monster.alive and has_velocity:
+                    decay = math.exp(-5.0 * dt)
+                    monster.vx *= decay
+                    monster.vy *= decay
+                    if (abs(monster.vx) + abs(monster.vy)) <= .05:
+                        monster.vx = 0.0
+                        monster.vy = 0.0
+                elif not has_velocity:
                     monster.vx = 0.0
-                if can_move is None or can_move(monster.x, next_y):
-                    monster.y = next_y
-                else:
                     monster.vy = 0.0
-            monster.vx *= max(0.0, 1.0 - 8.0 * dt)
-            monster.vy *= max(0.0, 1.0 - 8.0 * dt)
+            if getattr(monster, "launched_timer", 0.0) <= 0.0 and getattr(monster, "bowled_ids", None):
+                monster.bowled_ids.clear()
+                monster.launched_by = None
+        return events
 
     @staticmethod
     def _eligible_target(player, default_id=None):
@@ -633,21 +841,93 @@ class EnemyAISystem:
         return (getattr(player, "id", default_id), float(player.x), float(player.y),
                 getattr(player, "island_index", None))
 
+    @staticmethod
+    def _try_step_monster(enemy, move_x, move_y, step_dist, can_move):
+        """Move with axis-separated sliding and angled detours so terrain edges never trap AI."""
+        if step_dist <= 0.0:
+            return False
+        length = math.hypot(move_x, move_y)
+        if length < 1e-6:
+            return False
+        ux, uy = move_x / length, move_y / length
+        tx = enemy.x + ux * step_dist
+        ty = enemy.y + uy * step_dist
+        if can_move(tx, ty):
+            enemy.x, enemy.y = tx, ty
+            return True
+
+        # Axis-separated wall/shoreline slide.
+        moved = False
+        first_x = abs(ux) >= abs(uy)
+        if first_x:
+            if abs(ux) > 0.12 and can_move(tx, enemy.y):
+                enemy.x, moved = tx, True
+            if abs(uy) > 0.12 and can_move(enemy.x, ty):
+                enemy.y, moved = ty, True
+        else:
+            if abs(uy) > 0.12 and can_move(enemy.x, ty):
+                enemy.y, moved = ty, True
+            if abs(ux) > 0.12 and can_move(tx, enemy.y):
+                enemy.x, moved = tx, True
+        if moved:
+            return True
+
+        # Committed angled detour around ridges/building corners (no left/right oscillation).
+        sign = 1.0 if getattr(enemy, "strafe_sign", 1) >= 0 else -1.0
+        for angle in (0.60 * sign, -0.60 * sign, 1.15 * sign, -1.15 * sign, 1.70 * sign, -1.70 * sign):
+            ca, sa = math.cos(angle), math.sin(angle)
+            rx = ux * ca - uy * sa
+            ry = ux * sa + uy * ca
+            dx_pos = enemy.x + rx * step_dist
+            dy_pos = enemy.y + ry * step_dist
+            if can_move(dx_pos, dy_pos):
+                enemy.x, enemy.y = dx_pos, dy_pos
+                return True
+
+        # Edge recovery if a monster ever ended up pressed slightly past a walkable margin.
+        if not can_move(enemy.x, enemy.y):
+            home_dx = (enemy.home_x - enemy.x) if enemy.home_x is not None else ux
+            home_dy = (enemy.home_y - enemy.y) if enemy.home_y is not None else uy
+            home_len = math.hypot(home_dx, home_dy)
+            hx, hy = (home_dx / home_len, home_dy / home_len) if home_len > 1e-4 else (ux, uy)
+            for probe in (max(step_dist, 0.10), 0.25):
+                for rx, ry in ((ux, uy), (hx, hy), (1, 0), (-1, 0), (0, 1), (0, -1),
+                               (0.707, 0.707), (-0.707, 0.707), (0.707, -0.707), (-0.707, -0.707)):
+                    px, py = enemy.x + rx * probe, enemy.y + ry * probe
+                    if can_move(px, py):
+                        enemy.x, enemy.y = px, py
+                        return True
+        return False
+
     def _step_island_monsters(self, dt, active, targets, can_move):
+        dt = min(0.05, max(0.0, float(dt)))
         hits = []
         for enemy in active:
             enemy.attack_cooldown = max(0.0, enemy.attack_cooldown - dt)
+            enemy.aggro_timer = max(0.0, getattr(enemy, "aggro_timer", 0.0) - dt)
             enemy.decision_timer -= dt
             if getattr(enemy, "stun_timer", 0.0) > 0.0:
                 enemy.stun_timer = max(0.0, enemy.stun_timer - dt)
                 enemy.attack_timer = 0.0
-                enemy.state = "stunned" if enemy.stun_timer > 0.0 else "idle"
+                if enemy.stun_timer > 0.0:
+                    enemy.state = "stunned"
+                    continue
+                # Stun just ended: immediately fall through to re-acquire and chase!
+                enemy.state = "idle"
+                enemy.decision_timer = 0.0
+                enemy.attack_cooldown = min(enemy.attack_cooldown, 0.18)
+            if getattr(enemy, "launched_timer", 0.0) > 0.0:
+                enemy.attack_timer = 0.0
+                enemy.state = "stunned"
                 continue
+
+            fallback_dir = None
+            target_dir_x = None
             if not targets:
                 enemy.attack_timer = max(0.0, enemy.attack_timer - dt * 1.8)
                 home_dx, home_dy = enemy.home_x - enemy.x, enemy.home_y - enemy.y
                 home_dist = math.hypot(home_dx, home_dy)
-                if home_dist <= 2.0:
+                if home_dist <= 1.2:
                     enemy.state = "idle"
                     continue
                 enemy.state = "returning"
@@ -662,17 +942,24 @@ class EnemyAISystem:
                 dx, dy = px - enemy.x, py - enemy.y
                 distance = max(.001, math.hypot(dx, dy))
                 nx, ny = dx / distance, dy / distance
+                effective_awareness = (
+                    max(enemy.awareness, 20.0) if enemy.aggro_timer > 0.0 else enemy.awareness
+                )
 
-                if distance > enemy.awareness:
-                    home_dist = math.hypot(enemy.x - enemy.home_x, enemy.y - enemy.home_y)
-                    enemy.state = "returning" if home_dist > 2.0 else "idle"
-                    if enemy.state == "idle" and home_dist <= .2:
+                if distance > effective_awareness:
+                    enemy.attack_timer = max(0.0, enemy.attack_timer - dt * 1.8)
+                    home_dx, home_dy = enemy.home_x - enemy.x, enemy.home_y - enemy.y
+                    home_dist = math.hypot(home_dx, home_dy)
+                    if home_dist <= 1.2:
+                        enemy.state = "idle"
                         continue
-                    target_dx, target_dy = enemy.home_x - enemy.x, enemy.home_y - enemy.y
-                    target_len = max(.001, math.hypot(target_dx, target_dy))
-                    move_x, move_y = target_dx / target_len, target_dy / target_len
+                    enemy.state = "returning"
+                    target_len = max(.001, home_dist)
+                    move_x, move_y = home_dx / target_len, home_dy / target_len
                     speed = enemy.move_speed * .55
                 elif distance <= enemy.attack_range and enemy.attack_cooldown <= 0 and enemy.hit_flash <= 0:
+                    enemy.aggro_timer = max(enemy.aggro_timer, 2.5)
+                    enemy.facing = "right" if dx >= 0 else "left"
                     enemy.state = "windup"
                     enemy.attack_timer += dt
                     if enemy.attack_timer >= enemy.attack_windup:
@@ -682,22 +969,29 @@ class EnemyAISystem:
                         hits.append((enemy, target_id))
                     continue
                 else:
+                    enemy.aggro_timer = max(enemy.aggro_timer, 2.5)
                     enemy.attack_timer = max(0.0, enemy.attack_timer - dt * 1.8)
+                    target_dir_x = nx
                     if enemy.decision_timer <= 0:
                         enemy.decision_timer = .45 + (sum(ord(c) for c in enemy.id) % 25) / 100
                         if enemy.kind in ("pirate", "bandit", "thief"):
                             enemy.strafe_sign *= -1
 
                     low_health = enemy.health <= max(1, enemy.max_health * .3)
-                    if enemy.kind == "thief" and low_health and distance < 5.0:
+                    # Cornered or recently kicked/stunned thieves fight back instead of
+                    # hugging walls or ignoring a player right beside them.
+                    if (enemy.kind == "thief" and low_health and 1.35 < distance < 4.5
+                            and enemy.aggro_timer <= 5.0):
                         enemy.state, move_x, move_y = "retreat", -nx, -ny
-                        speed = enemy.move_speed * 1.2
+                        fallback_dir = (nx, ny)
+                        speed = enemy.move_speed * 1.15
                     elif enemy.kind in ("pirate", "bandit", "thief") and 1.8 < distance < 5.5:
                         enemy.state = "flank"
                         tangent_x, tangent_y = -ny * enemy.strafe_sign, nx * enemy.strafe_sign
                         move_x, move_y = nx * .72 + tangent_x * .68, ny * .72 + tangent_y * .68
                         move_len = max(.001, math.hypot(move_x, move_y))
                         move_x, move_y = move_x / move_len, move_y / move_len
+                        fallback_dir = (nx, ny)
                         speed = enemy.move_speed
                     else:
                         enemy.state, move_x, move_y = "chase", nx, ny
@@ -716,16 +1010,36 @@ class EnemyAISystem:
                     repel_y += oy / gap * (.85 - gap)
             move_x += repel_x * 1.8
             move_y += repel_y * 1.8
-            move_len = max(1.0, math.hypot(move_x, move_y))
-            tx = enemy.x + move_x / move_len * speed * dt
-            ty = enemy.y + move_y / move_len * speed * dt
-            if enemy.hit_flash <= 0 and can_move(tx, ty):
-                enemy.x, enemy.y = tx, ty
-                enemy.facing = "right" if move_x >= 0 else "left"
-                enemy.walk_phase = (enemy.walk_phase + dt * speed * 5.0) % 2
+            if enemy.hit_flash <= 0:
+                old_x, old_y = enemy.x, enemy.y
+                step_dist = speed * dt
+                moved = self._try_step_monster(enemy, move_x, move_y, step_dist, can_move)
+                if not moved and fallback_dir is not None:
+                    enemy.state = "chase"
+                    moved = self._try_step_monster(
+                        enemy, fallback_dir[0], fallback_dir[1], step_dist, can_move
+                    )
+                if moved:
+                    actual_dx = enemy.x - old_x
+                    if abs(actual_dx) > 1e-4:
+                        enemy.facing = "right" if actual_dx >= 0 else "left"
+                    elif target_dir_x is not None:
+                        enemy.facing = "right" if target_dir_x >= 0 else "left"
+                    enemy.walk_phase = (enemy.walk_phase + dt * speed * 5.0) % 2
         return hits
 
     def update(self, dt, player, monsters, island_index, can_move):
+        dt = min(0.05, max(0.0, float(dt)))
+        # Never freeze stun/aggro timers on other islands if the player steps off-island briefly.
+        for monster in monsters:
+            if not monster.alive or monster.island_index == island_index:
+                continue
+            monster.attack_cooldown = max(0.0, monster.attack_cooldown - dt)
+            monster.aggro_timer = max(0.0, getattr(monster, "aggro_timer", 0.0) - dt)
+            if getattr(monster, "stun_timer", 0.0) > 0.0:
+                monster.stun_timer = max(0.0, monster.stun_timer - dt)
+                monster.attack_timer = 0.0
+                monster.state = "stunned" if monster.stun_timer > 0.0 else "idle"
         active = [m for m in monsters if m.alive and m.island_index == island_index]
         if not active:
             return []
@@ -749,6 +1063,7 @@ class EnemyAISystem:
 
     def update_multiplayer(self, dt, players, monsters, world_owners, can_move):
         """Step all islands' monsters, targeting the nearest eligible player per island."""
+        dt = min(0.05, max(0.0, float(dt)))
         rows = len(world_owners)
         cols = len(world_owners[0]) if rows else 0
         players_by_island = {}

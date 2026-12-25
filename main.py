@@ -124,6 +124,11 @@ PARRY_DURATION = 0.25
 PARRY_COOLDOWN = 0.85
 MONSTER_STUN_DURATION = 1.2
 RIPOSTE_DURATION = 2.5
+KICK_COOLDOWN = 0.65
+CHARGE_STANCE_START = 0.20
+CHARGE_FULL_TIME = 0.40
+CHARGE_MAX_HOLD = 2.20
+CHARGE_MOVE_SCALE = 0.55
 
 SEA_LEVEL = 0.0
 SAND_LEVEL = 0.09
@@ -271,7 +276,8 @@ from modules.treant_boss import (BOSS_DAMAGED, ENCOUNTER_COMPLETED, PLAYER_HIT,
 # Shared by the server; generation and resource IDs have a single implementation.
 from modules.worldgen import (
     WORLD_VERSION, Island, Village, ResourceNode, World, Port, terrain, make_world,
-    generate_villages, compute_tile_pixels, generate_ports, can_stand, find_spawn, SpawnPool,
+    generate_villages, compute_tile_pixels, generate_ports, boss_portal_collision_rect,
+    can_stand, find_spawn, SpawnPool,
 )
 
 _OFFLINE_SPAWN_POOLS = {}
@@ -292,9 +298,9 @@ def movement_multiplier(world, player, is_sailing):
     return 1.0
 
 
-def move_player(world, player, direction, dt, is_sailing):
+def move_player(world, player, direction, dt, is_sailing, speed_scale=1.0):
     if direction.length_squared() == 0: return
-    speed = PLAYER_SPEED * movement_multiplier(world, player, is_sailing)
+    speed = PLAYER_SPEED * movement_multiplier(world, player, is_sailing) * max(0.1, float(speed_scale))
     movement = direction.normalize() * speed * dt
     steps = max(1, math.ceil(movement.length() / 0.12))
     movement /= steps
@@ -653,6 +659,16 @@ def draw_monster(screen, monster, camera_x, camera_y):
         pygame.draw.arc(screen, (245, 165, 65), (x - 22, y - 12, 44, 18), 0, math.pi, 2)
 
 
+def draw_dying_monster(screen, ghost, camera_x, camera_y):
+    """Brief fading knockback slide when a monster is defeated so kills never blink out in 1 frame."""
+    ratio = max(0.0, min(1.0, ghost["life"] / max(0.01, ghost["max_life"])))
+    x = round(ghost["x"] * LOCAL_TILE_SIZE) - camera_x
+    y = round(ghost["y"] * LOCAL_TILE_SIZE) - camera_y
+    sprite = entity_sprite(ghost["kind"], ghost["facing"], int(ghost["walk_phase"]), ratio > 0.45).copy()
+    sprite.set_alpha(max(25, round(240 * ratio)))
+    screen.blit(sprite, sprite.get_rect(midbottom=(x, y + 2)))
+
+
 def draw_animal(screen, animal, camera_x, camera_y):
     x = round(animal.x * LOCAL_TILE_SIZE) - camera_x
     y = round(animal.y * LOCAL_TILE_SIZE) - camera_y
@@ -690,10 +706,93 @@ def draw_sword_attack(screen, position, facing, combat, riposte_active=False):
     x, y = position
     dx, dy = {"up": (0, -1), "down": (0, 1), "left": (-1, 0), "right": (1, 0)}.get(facing, (0, 1))
     attack = combat.attack_profile()
-    progress = min(1.0, combat.timer / attack["duration"])
+    progress = min(1.0, combat.timer / max(0.001, attack["duration"]))
+    base_angle = math.atan2(dy, dx)
+
+    if combat.attack_kind == "kick":
+        # Crisp pixel boot-arc + forward shockwave rings (no sword blade).
+        active = attack["active"][0] <= combat.timer <= attack["active"][1]
+        kick_origin = (round(x + dx * 10), round(y - 12 + dy * 10))
+        size = 136
+        half = size // 2
+        layer = pygame.Surface((size, size), pygame.SRCALPHA)
+        fade = max(0.0, 1.0 - progress)
+        alpha = round(235 * (0.45 + 0.55 * fade))
+        # Forward boot strike smear.
+        boot_reach = 14 + round(22 * math.sin(min(1.0, progress * 1.45) * math.pi))
+        bx = round(half + dx * boot_reach)
+        by = round(half + dy * boot_reach)
+        pygame.draw.line(layer, (70, 42, 26, alpha), (half, half), (bx, by), 7)
+        pygame.draw.rect(layer, (128, 80, 46, alpha), (bx - 5, by - 5, 10, 10))
+        pygame.draw.rect(layer, (255, 224, 130, alpha), (bx - 3, by - 3, 6, 6))
+        # Concentric pixel shockwave arcs surging forward.
+        for wave in range(2):
+            radius = 16 + wave * 12 + round(progress * (34 + wave * 8))
+            forward = 8 + wave * 6 + round(progress * 18)
+            cx = half + math.cos(base_angle) * forward
+            cy = half + math.sin(base_angle) * forward
+            pts = []
+            for idx in range(13):
+                a = base_angle - 0.95 + idx / 12 * 1.90
+                pts.append((round(cx + math.cos(a) * radius), round(cy + math.sin(a) * radius)))
+            col = ((255, 232, 130, alpha) if wave == 0 else (255, 250, 225, round(alpha * 0.85)))
+            pygame.draw.lines(layer, col, False, pts, 5 - wave * 2)
+        if active:
+            for side in (-0.55, 0.0, 0.55):
+                a = base_angle + side
+                p0 = (round(half + math.cos(a) * 18), round(half + math.sin(a) * 18))
+                p1 = (round(half + math.cos(a) * (34 + progress * 24)),
+                      round(half + math.sin(a) * (34 + progress * 24)))
+                pygame.draw.line(layer, (255, 240, 165, alpha), p0, p1, 2)
+        screen.blit(layer, (kick_origin[0] - half, kick_origin[1] - half))
+        return
+
+    if combat.attack_kind == "charged":
+        # 360-degree circular pixel Whirlwind Slash ring + spinning blade.
+        eased = progress * progress * (3.0 - 2.0 * progress)
+        angle = base_angle + eased * math.tau * 1.45
+        radius_px = round(attack["reach"] * LOCAL_TILE_SIZE * 0.86)
+        size = max(230, radius_px * 2 + 40)
+        half = size // 2
+        center_pos = (round(x), round(y - 16))
+        layer = pygame.Surface((size, size), pygame.SRCALPHA)
+        fade = max(0.0, 1.0 - max(0.0, progress - 0.35) / 0.65)
+        alpha = round(235 * fade)
+        for band, rad_off, width in ((0, 8, 9), (1, 0, 6), (2, -9, 3)):
+            r = max(12, radius_px + rad_off)
+            pts = []
+            for idx in range(29):
+                a = angle - idx * (math.tau / 26)
+                pts.append((round(half + math.cos(a) * r), round(half + math.sin(a) * r)))
+            if riposte_active:
+                col = ((255, 165, 35, alpha // 2), (255, 224, 72, alpha), (255, 254, 220, alpha))[band]
+            else:
+                col = ((255, 178, 42, round(alpha * 0.65)), (255, 224, 96, alpha), (235, 252, 255, alpha))[band]
+            pygame.draw.lines(layer, col, False, pts, width)
+        # Stepped pixel sparks orbiting the 360-degree ring.
+        for i in range(14):
+            a = angle - i * (math.tau / 14)
+            px_s = round(half + math.cos(a) * (radius_px + 4))
+            py_s = round(half + math.sin(a) * (radius_px + 4))
+            sz = 5 if i % 3 == 0 else 3
+            pygame.draw.rect(layer, (255, 248, 185, alpha), (px_s - sz // 2, py_s - sz // 2, sz, sz))
+        screen.blit(layer, (center_pos[0] - half, center_pos[1] - half), special_flags=pygame.BLEND_RGBA_ADD)
+        # Spinning sword blade sweeping the outer edge.
+        blade_len = max(44, min(62, radius_px - 18))
+        end = (round(center_pos[0] + math.cos(angle) * blade_len),
+               round(center_pos[1] + math.sin(angle) * blade_len))
+        pygame.draw.line(screen, (35, 33, 40), center_pos, end, 9)
+        pygame.draw.line(screen, (255, 225, 115), center_pos, end, 5)
+        pygame.draw.line(screen, (255, 255, 240), center_pos, end, 2)
+        badge = pixel_text(tr("combat.whirlwind"), 1, (255, 232, 108))
+        badge_sh = pixel_text(tr("combat.whirlwind"), 1, (26, 14, 12))
+        brect = badge.get_rect(center=(round(x), round(y - 68)))
+        screen.blit(badge_sh, brect.move(1, 1))
+        screen.blit(badge, brect)
+        return
+
     frame_index = min(23, int(progress * 24))
     eased = progress * progress * (3.0 - 2.0 * progress)
-    base_angle = math.atan2(dy, dx)
     combo = combat.combo_step
     if combat.attack_kind == "dash":
         start_offset, sweep_size = -1.75, 3.5
@@ -795,6 +894,52 @@ def draw_sword_attack(screen, position, facing, combat, riposte_active=False):
         badge = pygame.font.Font(None, 22).render(badge_text, True,
                                                   (255, 220, 105) if combo >= 3 else (175, 225, 255))
         screen.blit(badge, badge.get_rect(center=(round(x), round(y - 64))))
+
+
+def draw_charge_stance(screen, position, charge_ratio, charge_ready, game_time):
+    """Pulsing golden charge ring, rising glints, and subtle bar while holding J."""
+    x, y = round(position[0]), round(position[1])
+    ratio = max(0.0, min(1.0, float(charge_ratio)))
+    pulse = 0.5 + 0.5 * math.sin(game_time * (22.0 if charge_ready else 12.0))
+    layer = pygame.Surface((116, 116), pygame.SRCALPHA)
+    cx, cy = 58, 58
+    rad = round(20 + 10 * ratio + (3 * pulse if charge_ready else 0))
+    ring_col = ((255, 245, 165, round(170 + 75 * pulse)) if charge_ready
+                else (255, 198, 66, round(95 + 85 * ratio)))
+    pygame.draw.circle(layer, ring_col, (cx, cy), rad, 3 if charge_ready else 2)
+    # Inward-converging pixel energy motes.
+    mote_count = 6 if charge_ready else 4
+    for i in range(mote_count):
+        a = game_time * (6.5 if charge_ready else 3.8) + i * math.tau / mote_count
+        dist = 32 - 14 * ratio + (3 * math.sin(game_time * 14 + i) if charge_ready else 0)
+        mx = round(cx + math.cos(a) * dist)
+        my = round(cy + math.sin(a) * dist * 0.72)
+        col = (255, 252, 215, 230) if charge_ready else (255, 214, 88, 200)
+        pygame.draw.rect(layer, col, (mx - 2, my - 2, 4, 4))
+    if charge_ready:
+        # Bright cross-glint above blade shoulder when full charge locks in.
+        gx, gy = cx, cy - 26
+        glen = round(8 + 5 * pulse)
+        pygame.draw.line(layer, (255, 250, 195, 235), (gx - glen, gy), (gx + glen, gy), 2)
+        pygame.draw.line(layer, (255, 250, 195, 235), (gx, gy - glen), (gx, gy + glen), 2)
+    screen.blit(layer, (x - cx, y - 16 - cy))
+    # Subtle compact charge bar directly below feet.
+    bar_w, bar_h = 38, 5
+    bar_rect = pygame.Rect(x - bar_w // 2, y + 6, bar_w, bar_h)
+    fill_col = (255, 242, 128) if charge_ready else (245, 186, 62)
+    pixel_bar(screen, bar_rect, ratio, fill_col, (26, 18, 14), (225, 185, 92))
+
+
+def draw_arrows_list(screen, arrows, camera_x, camera_y):
+    """Render flying arrows with feathered shafts and dark iron tips."""
+    for arrow in arrows:
+        ax = round(arrow["x"] * LOCAL_TILE_SIZE - camera_x)
+        ay = round(arrow["y"] * LOCAL_TILE_SIZE - camera_y)
+        angle = math.atan2(arrow["vy"], arrow["vx"])
+        tail = (round(ax - math.cos(angle) * 16), round(ay - math.sin(angle) * 16))
+        pygame.draw.line(screen, (32, 22, 16), tail, (ax, ay), 5)
+        pygame.draw.line(screen, (238, 218, 168), tail, (ax, ay), 3)
+        pygame.draw.circle(screen, (245, 248, 252), (ax, ay), 2)
 
 
 def draw_dodge_afterimages(screen, afterimages, camera_x, camera_y):
@@ -2646,6 +2791,13 @@ class GameSession:
         self.parry_timer = 0.0
         self.parry_cooldown = 0.0
         self.riposte_timer = 0.0
+        self.kick_cooldown = 0.0
+        self.j_held = False
+        self.j_hold_time = 0.0
+        self.charge_ready = False
+        self.boss_arrows = []
+        self.seen_arrow_ids = set()
+        self.dying_monsters = []
         self.hit_stop_timer = 0.0
         self.screen_shake_timer = 0.0
         self.screen_shake_duration = 0.1
@@ -3360,6 +3512,8 @@ class GameSession:
         self._play_random_sfx(("sword_slice_1", "sword_slice_2"), "combat", restart_if_busy=True)
         if stunned_enemy is not None:
             stunned_enemy.stun_timer = MONSTER_STUN_DURATION
+            if hasattr(stunned_enemy, "aggro_timer"):
+                stunned_enemy.aggro_timer = max(stunned_enemy.aggro_timer, 7.5)
             stunned_enemy.attack_timer = 0.0
             stunned_enemy.state = "stunned"
             dx = stunned_enemy.x - self.player.x
@@ -3421,8 +3575,307 @@ class GameSession:
                         scale=2, duration=0.95, zone=ezone,
                     )
                     self.trigger_screen_shake(5.5, 0.16)
+                elif ev.get('kick'):
+                    self.spawn_colored_burst(ex, ey, ((255, 235, 150), (225, 190, 130), (255, 250, 220)), 8)
+                    if not ev.get('defeated'):
+                        self.spawn_combat_popup(
+                            tr("combat.stunned"), ex, ey - 1.25, (255, 198, 88),
+                            scale=1, duration=0.85, zone=ezone,
+                        )
+                    self.trigger_screen_shake(3.8, 0.12)
                 else:
                     self.trigger_screen_shake(4.2 if crit else 2.2, 0.13 if crit else 0.09)
+            elif etype == 'wall_slam':
+                dmg = max(1, round(float(ev.get('damage', 2))))
+                self.spawn_colored_burst(ex, ey, ((205, 188, 162), (145, 128, 108), (255, 225, 130)), 16)
+                self.spawn_combat_popup(str(dmg), ex, ey - 0.85, (255, 224, 72), scale=2, duration=0.90, zone=ezone)
+                self.spawn_combat_popup(tr("combat.wall_slam"), ex, ey - 1.40, (255, 212, 78), scale=2, duration=1.05, zone=ezone)
+                self.trigger_screen_shake(6.5, 0.20)
+            elif etype == 'bowling':
+                dmg = max(1, round(float(ev.get('damage', 1))))
+                self.spawn_colored_burst(ex, ey, ((225, 200, 155), (255, 225, 120), (175, 152, 125)), 9)
+                self.spawn_combat_popup(str(dmg), ex, ey - 0.85, (255, 208, 95), scale=2, duration=0.82, zone=ezone)
+                self.spawn_combat_popup(tr("combat.bowling"), ex, ey - 1.30, (255, 214, 105), scale=1, duration=0.85, zone=ezone)
+                self.trigger_screen_shake(4.0, 0.13)
+
+    def _handle_physics_events(self, events):
+        for ev in events:
+            monster = ev.get("monster")
+            if monster is None:
+                continue
+            dmg = int(ev.get("damage", 1))
+            self.award_combat_xp(dmg, getattr(monster, "kind", "enemy"))
+            if ev.get("type") == "wall_slam":
+                self.spawn_colored_burst(monster.x, monster.y,
+                                         ((205, 188, 162), (145, 128, 108), (255, 225, 130)), 16)
+                self.spawn_combat_popup(str(dmg), monster.x, monster.y - 0.85, (255, 224, 72), scale=2, duration=0.90)
+                self.spawn_combat_popup(tr("combat.wall_slam"), monster.x, monster.y - 1.40,
+                                        (255, 212, 78), scale=2, duration=1.05)
+                self.trigger_screen_shake(6.5, 0.20)
+            elif ev.get("type") == "bowling":
+                self.spawn_colored_burst(monster.x, monster.y,
+                                         ((225, 200, 155), (255, 225, 120), (175, 152, 125)), 9)
+                self.spawn_combat_popup(str(dmg), monster.x, monster.y - 0.85, (255, 208, 95), scale=2, duration=0.82)
+                self.spawn_combat_popup(tr("combat.bowling"), monster.x, monster.y - 1.30,
+                                        (255, 214, 105), scale=1, duration=0.85)
+                self.trigger_screen_shake(4.0, 0.13)
+
+    def cancel_charge(self):
+        self.j_held = False
+        self.j_hold_time = 0.0
+        self.charge_ready = False
+
+    def charge_stance_ratio(self):
+        if not self.j_held or self.j_hold_time < CHARGE_STANCE_START:
+            return 0.0
+        span = max(0.01, CHARGE_FULL_TIME - CHARGE_STANCE_START)
+        return max(0.0, min(1.0, (self.j_hold_time - CHARGE_STANCE_START) / span))
+
+    def release_charged_attack(self):
+        was_ready = self.charge_ready
+        self.cancel_charge()
+        if (not was_ready or not self.equipment.get("sword") or self.is_sailing
+                or self.map_open or self.dialogue.active or self.player_exhaust_timer > 0):
+            return False
+        # Unleash 360-degree Whirlwind immediately on release.
+        self.combat.state = "idle"
+        self.combat.queued_kind = None
+        if self.combat.start_attack("charged"):
+            self.spawn_colored_burst(self.player.x, self.player.y,
+                                     ((255, 224, 78), (255, 250, 200), (120, 230, 255)), 12)
+            self.trigger_screen_shake(4.5, 0.16)
+            return True
+        return False
+
+    def update_charge_stance(self, dt):
+        if not self.j_held:
+            return
+        blocked = (self.is_sailing or self.map_open or self.paused or self.dialogue.active
+                   or self.dash_timer > 0 or self.parry_timer > 0
+                   or self.player_exhaust_timer > 0 or not self.equipment.get("sword"))
+        if blocked:
+            self.cancel_charge()
+            return
+        keys = pygame.key.get_pressed()
+        if not keys[pygame.K_j]:
+            self.release_charged_attack()
+            return
+        self.j_hold_time += dt
+        if not self.charge_ready and self.j_hold_time >= CHARGE_FULL_TIME:
+            self.charge_ready = True
+            self.dodge_flash_timer = 0.14
+            self.dodge_flash_color = (255, 240, 140, 210)
+            self.spawn_colored_burst(self.player.x, self.player.y,
+                                     ((255, 224, 78), (255, 252, 210)), 6)
+        elif self.j_hold_time >= CHARGE_MAX_HOLD:
+            self.release_charged_attack()
+
+    def start_kick(self):
+        if (self.kick_cooldown > 0 or self.is_sailing or self.map_open
+                or self.dialogue.active or self.player_exhaust_timer > 0 or self.dash_timer > 0):
+            return False
+        self.cancel_charge()
+        self.parry_timer = 0.0
+        if self.combat.start_attack("kick"):
+            self.kick_cooldown = KICK_COOLDOWN
+            return True
+        return False
+
+    def boss_arena_camera(self):
+        world_w = self.treant_encounter.config.arena_width * LOCAL_TILE_SIZE
+        world_h = self.treant_encounter.config.arena_height * LOCAL_TILE_SIZE
+        return (world_w - GAME_WIDTH) / 2.0, (world_h - GAME_HEIGHT) / 2.0
+
+    def _spawn_dying_monster(self, monster, vx=None, vy=None):
+        kvx = float(monster.vx if vx is None else vx)
+        kvy = float(monster.vy if vy is None else vy)
+        self.dying_monsters.append({
+            "kind": monster.kind,
+            "x": float(monster.x),
+            "y": float(monster.y),
+            "vx": kvx,
+            "vy": kvy,
+            "facing": monster.facing,
+            "walk_phase": float(monster.walk_phase),
+            "life": 0.28,
+            "max_life": 0.28,
+        })
+        if len(self.dying_monsters) > 12:
+            self.dying_monsters.pop(0)
+
+    def arrow_hits_overworld_obstacle(self, x, y):
+        tx, ty = math.floor(x), math.floor(y)
+        if not (0 <= tx < COLS and 0 <= ty < ROWS):
+            return True
+        if (tx, ty) in self.world.buildings:
+            return True
+        gate = boss_portal_collision_rect(self.world)
+        if gate is not None and gate[0] <= x <= gate[2] and gate[1] <= y <= gate[3]:
+            return True
+        return False
+
+    def sync_remote_arrows(self):
+        """Spawn visual-only remote arrows from server launch events (deduplicated & zone-scoped)."""
+        if not (self.network and self.network.connected):
+            return
+        with self.network.lock:
+            launches = list(getattr(self.network, 'arrow_launches', []))
+            if hasattr(self.network, 'arrow_launches'):
+                self.network.arrow_launches.clear()
+        if not launches:
+            return
+        my_pid = self.my_player_id()
+        active_zone = "boss_arena" if self.boss_active else "overworld"
+        for info in launches:
+            if not isinstance(info, dict):
+                continue
+            aid = info.get('arrow_id')
+            if not aid or aid in self.seen_arrow_ids:
+                continue
+            self.seen_arrow_ids.add(aid)
+            if len(self.seen_arrow_ids) > 256:
+                self.seen_arrow_ids = set(list(self.seen_arrow_ids)[-128:])
+            owner_id = info.get('owner_id')
+            if owner_id == my_pid:
+                continue
+            zone = info.get('zone', 'overworld')
+            if zone != active_zone:
+                continue
+            try:
+                ax = float(info.get('x', 0.0))
+                ay = float(info.get('y', 0.0))
+                vx = float(info.get('vx', 0.0))
+                vy = float(info.get('vy', 0.0))
+                max_range = float(info.get('max_range', 18.0))
+            except (TypeError, ValueError):
+                continue
+            if not all(math.isfinite(v) for v in (ax, ay, vx, vy, max_range)):
+                continue
+            speed = math.hypot(vx, vy)
+            if speed < 0.5:
+                continue
+            max_range = max(1.0, min(26.0, max_range))
+            life = min(1.8, max_range / speed + 0.05)
+            arrow_obj = {
+                "arrow_id": aid,
+                "owner_id": owner_id,
+                "x": ax, "y": ay,
+                "vx": vx, "vy": vy,
+                "life": life,
+                "traveled": 0.0,
+                "max_range": max_range,
+                "remote": True,
+            }
+            if zone == "boss_arena":
+                self.boss_arrows.append(arrow_obj)
+            else:
+                if math.hypot(ax - self.player.x, ay - self.player.y) > 28.0:
+                    continue
+                self.arrows.append(arrow_obj)
+
+    def fire_boss_arrow(self, mouse_pos):
+        if self.arrow_cooldown > 0 or self.dialogue.active:
+            return False
+        if self.inventory.get("Ok", 0) <= 0:
+            self.add_toast(tr("toast.no_arrows"), color=(255, 135, 105))
+            return False
+        cam_x, cam_y = self.boss_arena_camera()
+        target_x = (mouse_pos[0] + cam_x) / LOCAL_TILE_SIZE
+        target_y = (mouse_pos[1] + cam_y) / LOCAL_TILE_SIZE
+        origin_x, origin_y = self.player.x, self.player.y - 0.32
+        dx, dy = target_x - origin_x, target_y - origin_y
+        length = math.hypot(dx, dy)
+        if length < 0.01:
+            return False
+        dx, dy = dx / length, dy / length
+        stats = self.progression.stats("bow")
+        self.inventory["Ok"] -= 1
+        self.boss_attack_sequence += 1
+        arrow_id = f"ba:{self.my_player_id()}:{self.boss_attack_sequence}"
+        speed = 13.5
+        vx, vy = dx * speed, dy * speed
+        max_range = round(min(22.0, speed * 1.45 * stats.range_multiplier), 2)
+        life = min(1.8, max_range / speed + 0.05)
+        self.boss_arrows.append({
+            "arrow_id": arrow_id,
+            "owner_id": self.my_player_id(),
+            "x": origin_x, "y": origin_y,
+            "vx": vx, "vy": vy,
+            "life": life,
+            "traveled": 0.0,
+            "max_range": max_range,
+            "damage": 2 + stats.damage_bonus,
+            "weapon_level": stats.level,
+            "attack_id": arrow_id,
+            "remote": False,
+        })
+        self.facing = ("right" if dx > 0 else "left") if abs(dx) > abs(dy) else ("down" if dy > 0 else "up")
+        self.arrow_cooldown = .38 / stats.attack_speed_multiplier
+        self._play_sfx("bow_and_arrow", "combat", max_instances=2, restart_if_busy=True)
+        if self.network and self.network.connected:
+            self.network.launch_arrow(arrow_id, "boss_arena", origin_x, origin_y, vx, vy, max_range)
+            self.net_timer = 0.05
+        return True
+
+    def update_boss_arrows(self, dt, online_authority):
+        if not self.boss_arrows:
+            return
+        hb = self.treant_encounter.boss_hitbox
+        arena_w = self.treant_encounter.config.arena_width
+        arena_h = self.treant_encounter.config.arena_height
+        boss_live = self.treant_encounter.state not in (
+            BossState.PHASE_TRANSITION, BossState.DYING, BossState.DEFEATED
+        ) and self.treant_encounter.get_result() == EncounterResult.IN_PROGRESS
+        steps = 2
+        sub_dt = dt / steps
+        for arrow in self.boss_arrows:
+            arrow["life"] -= dt
+            if arrow["life"] <= 0:
+                continue
+            max_range = float(arrow.get("max_range", 22.0))
+            for _ in range(steps):
+                if arrow["life"] <= 0:
+                    break
+                step_dx = arrow["vx"] * sub_dt
+                step_dy = arrow["vy"] * sub_dt
+                arrow["x"] += step_dx
+                arrow["y"] += step_dy
+                arrow["traveled"] = arrow.get("traveled", 0.0) + math.hypot(step_dx, step_dy)
+                ax, ay = arrow["x"], arrow["y"]
+                if (arrow["traveled"] >= max_range
+                        or not (0.0 <= ax <= arena_w and 0.0 <= ay <= arena_h)):
+                    arrow["life"] = 0
+                    break
+                if (boss_live
+                        and hb.left - 0.16 <= ax <= hb.right + 0.16
+                        and hb.top - 0.16 <= ay <= hb.bottom + 0.16):
+                    arrow["life"] = 0
+                    self.spawn_impact(ax, ay, 5)
+                    if not arrow.get("remote", False):
+                        if online_authority:
+                            self.network.attack_treant_boss(
+                                arrow["attack_id"], "bow", 1,
+                                arrow.get("weapon_level", 1), impact_pos=(ax, ay),
+                            )
+                            self.net_timer = 0.05
+                        else:
+                            dealt = arrow.get("damage", 2)
+                            accepted = self.treant_encounter.register_player_attack(PlayerAttack(
+                                arrow["attack_id"], str(self.my_player_id()),
+                                ax - 0.35, ay - 0.35, 0.7, 0.7, dealt, 0.0,
+                            ))
+                            if accepted:
+                                self.spawn_combat_popup(
+                                    str(round(dealt)), ax, ay - 0.45,
+                                    (248, 246, 240), scale=2, duration=0.80, zone="boss_arena",
+                                )
+                                self.trigger_screen_shake(2.2, 0.09)
+                    break
+                if arrow["traveled"] > 0.25 and not self.treant_encounter.can_stand(ax, ay, 0.04):
+                    arrow["life"] = 0
+                    self.spawn_colored_burst(ax, ay, ((190, 175, 148), (135, 118, 98)), 4)
+                    break
+        self.boss_arrows = [a for a in self.boss_arrows if a["life"] > 0]
 
     def spawn_loot(self, x, y, item, count=1):
         drop = LootDrop(f"loot:{self.seed}:{self.next_loot_id}", x, y, item, count,
@@ -3652,8 +4105,11 @@ class GameSession:
         if monster.id in self.processed_deaths:
             return
         self.processed_deaths.add(monster.id)
+        self._spawn_dying_monster(monster)
         self.quest_system.monster_defeated(monster)
         self.enemy_loot(monster)
+        if self.combat.attacking and self.combat.attack_kind == "kick":
+            return
         finisher_chance = .68 if self.combat.attack_kind == "dash" else (.48 if self.combat.combo_step >= 3 else .28)
         if self.execution is not None or self.combat_rng.random() >= finisher_chance:
             return
@@ -3698,8 +4154,47 @@ class GameSession:
             for animal in self.animal_system.animals:
                 animal.hit_flash = max(0.0, animal.hit_flash - dt)
         if self.has_enemy_authority():
+            step_dt = min(0.05, max(0.0, dt))
             for monster in self.quest_system.monsters:
-                monster.hit_flash = max(0.0, monster.hit_flash - dt)
+                monster.hit_flash = max(0.0, monster.hit_flash - step_dt)
+                # Smoothly extrapolate authoritative knockback velocity between 50ms snapshots.
+                if monster.alive and (abs(monster.vx) + abs(monster.vy)) > 0.08:
+                    nx = monster.x + monster.vx * step_dt
+                    ny = monster.y + monster.vy * step_dt
+                    if can_stand(self.world, nx, monster.y, False):
+                        monster.x = nx
+                    else:
+                        monster.vx = 0.0
+                    if can_stand(self.world, monster.x, ny, False):
+                        monster.y = ny
+                    else:
+                        monster.vy = 0.0
+                    decay = math.exp(-5.0 * step_dt)
+                    monster.vx *= decay
+                    monster.vy *= decay
+        if self.dying_monsters:
+            step_dt = min(0.05, max(0.0, dt))
+            for ghost in self.dying_monsters:
+                ghost["life"] -= step_dt
+                speed = math.hypot(ghost["vx"], ghost["vy"])
+                if speed > 0.05 and step_dt > 0.0:
+                    steps = max(1, min(8, int(math.ceil(speed * step_dt / 0.12))))
+                    sub_dt = step_dt / steps
+                    for _ in range(steps):
+                        nx = ghost["x"] + ghost["vx"] * sub_dt
+                        ny = ghost["y"] + ghost["vy"] * sub_dt
+                        if can_stand(self.world, nx, ghost["y"], False):
+                            ghost["x"] = nx
+                        else:
+                            ghost["vx"] = 0.0
+                        if can_stand(self.world, ghost["x"], ny, False):
+                            ghost["y"] = ny
+                        else:
+                            ghost["vy"] = 0.0
+                        decay = math.exp(-5.5 * sub_dt)
+                        ghost["vx"] *= decay
+                        ghost["vy"] *= decay
+            self.dying_monsters = [g for g in self.dying_monsters if g["life"] > 0]
         if self.has_naval_authority():
             for ship in self.naval.ships:
                 ship.hit_flash = max(0.0, ship.hit_flash - dt)
@@ -3886,6 +4381,8 @@ class GameSession:
         self.combat.queued_kind = None
         self.dash_timer = 0.0
         self.parry_timer = 0.0
+        self.cancel_charge()
+        self.boss_arrows.clear()
         self.dodge_afterimages.clear()
         self.dash_effects.clear()
         self.impact_particles.clear()
@@ -3916,6 +4413,8 @@ class GameSession:
         self.combat.queued_kind = None
         self.dash_timer = 0.0
         self.parry_timer = 0.0
+        self.cancel_charge()
+        self.boss_arrows.clear()
         self.dodge_afterimages.clear()
         self.dash_effects.clear()
         self.impact_particles.clear()
@@ -3953,7 +4452,11 @@ class GameSession:
         self.parry_timer = max(0.0, self.parry_timer - dt)
         self.parry_cooldown = max(0.0, self.parry_cooldown - dt)
         self.riposte_timer = max(0.0, self.riposte_timer - dt)
+        self.kick_cooldown = max(0.0, self.kick_cooldown - dt)
+        self.arrow_cooldown = max(0.0, self.arrow_cooldown - dt)
         self.screen_shake_timer = max(0.0, self.screen_shake_timer - dt)
+        self.update_charge_stance(dt)
+        self.update_boss_arrows(dt, online_authority)
         self.energy = min(self.max_energy, self.energy + 7.0 * dt)
         for effect in self.dash_effects:
             effect["life"] -= dt
@@ -3999,6 +4502,7 @@ class GameSession:
                 self.net_timer = 0.0
                 self.sync_treant_network_progress()
                 self.sync_combat_events()
+                self.sync_remote_arrows()
             self.update_characters(dt, 0.0)
             return
         old = (self.player.x, self.player.y)
@@ -4031,26 +4535,19 @@ class GameSession:
             )
             if direction.length_squared() and not self.dialogue.active:
                 direction = direction.normalize()
-                desired = (self.player.x + direction.x * PLAYER_SPEED * dt,
-                           self.player.y + direction.y * PLAYER_SPEED * dt)
+                speed = PLAYER_SPEED * (CHARGE_MOVE_SCALE if self.charge_stance_ratio() > 0 else 1.0)
+                desired = (self.player.x + direction.x * speed * dt,
+                           self.player.y + direction.y * speed * dt)
                 self.player.update(self.treant_encounter.constrain_motion(old, desired))
                 self.facing = ("right" if direction.x > 0 else "left") if abs(direction.x) > abs(direction.y) else ("down" if direction.y > 0 else "up")
 
         # Reuse the normal sword timing, damage, range and animation.  The boss
         # accepts a unique swing id only once, so one visual attack cannot double-hit.
-        was_attacking = self.combat.attacking
-        previous_attack_timer = self.combat.timer
         self.combat.update(dt, self.player, self.facing, [], lambda _target: None)
-        if (self.combat.attacking
-                and (not was_attacking or self.combat.timer < previous_attack_timer)):
-            self.boss_attack_sequence += 1
-            self.boss_attack_id = f"main:{self.my_player_id()}:{self.boss_attack_sequence}"
         if self.combat.attacking:
+            self.boss_attack_id = f"main:{self.my_player_id()}:sw{self.combat.swing_serial}"
             profile = self.combat.attack_profile()
             if profile["active"][0] <= self.combat.timer <= profile["active"][1]:
-                if self.boss_attack_id is None:
-                    self.boss_attack_sequence += 1
-                    self.boss_attack_id = f"main:{self.my_player_id()}:{self.boss_attack_sequence}"
                 x, y, width, height = self.combat.hitbox(self.player, self.facing)
                 if online_authority:
                     accepted = False
@@ -4061,7 +4558,8 @@ class GameSession:
                         )
                         self.combat.hit_targets.add("treant-requested")
                 else:
-                    riposte_hit = self.riposte_timer > 0
+                    is_kick = self.combat.attack_kind == "kick"
+                    riposte_hit = self.riposte_timer > 0 and not is_kick
                     dealt = profile["damage"] * (2 if riposte_hit else 1)
                     accepted = self.treant_encounter.register_player_attack(PlayerAttack(
                         self.boss_attack_id, str(self.my_player_id()), x, y, width, height,
@@ -4072,7 +4570,7 @@ class GameSession:
                         self.combat.hit_stop = .055 if riposte_hit else .045
                         self.combat.impact_pulse = .16
                         bx, by = self.treant_encounter.boss_x, self.treant_encounter.boss_y - 0.85
-                        is_crit = riposte_hit or self.combat.combo_step >= 3 or self.combat.attack_kind == "dash"
+                        is_crit = riposte_hit or self.combat.combo_step >= 3 or self.combat.attack_kind in ("dash", "charged")
                         self.spawn_combat_popup(
                             str(round(dealt)), bx, by,
                             (255, 224, 72) if is_crit else (248, 246, 240),
@@ -4088,6 +4586,9 @@ class GameSession:
                                 scale=2, duration=0.95, zone="boss_arena",
                             )
                             self.trigger_screen_shake(5.5, 0.16)
+                        elif is_kick:
+                            self.spawn_impact(bx, by, 4)
+                            self.trigger_screen_shake(2.0, 0.08)
                         else:
                             self.trigger_screen_shake(4.0 if is_crit else 2.2, 0.12 if is_crit else 0.09)
         else:
@@ -4118,6 +4619,7 @@ class GameSession:
                 self.net_timer = 0.0
                 self.sync_treant_network_progress()
                 self.sync_combat_events()
+                self.sync_remote_arrows()
             self.previous_pos = tuple(self.player)
             self.update_characters(dt, math.hypot(dx, dy) / max(dt, 1e-6))
             return
@@ -4261,6 +4763,8 @@ class GameSession:
                 self.combat.queued_kind = None
                 self.dash_timer = 0.0
                 self.parry_timer = 0.0
+                self.cancel_charge()
+                self.boss_arrows.clear()
                 self.dodge_afterimages.clear()
                 self.dash_effects.clear()
                 self.impact_particles.clear()
@@ -4269,6 +4773,31 @@ class GameSession:
                 self.dialogue.active = False
             if isinstance(boss_snapshot, dict):
                 self.treant_encounter.apply_state_snapshot(boss_snapshot)
+            if not getattr(self.network, 'arrow_replication', False):
+                my_pid = self.my_player_id()
+                for arrow_info in state.get('boss_arrows', ()):
+                    if not isinstance(arrow_info, dict):
+                        continue
+                    aid = f"legacy-ba:{arrow_info.get('id')}"
+                    if arrow_info.get('id') is None or aid in self.seen_arrow_ids:
+                        continue
+                    self.seen_arrow_ids.add(aid)
+                    if len(self.seen_arrow_ids) > 256:
+                        self.seen_arrow_ids = set(list(self.seen_arrow_ids)[-128:])
+                    if arrow_info.get('owner') == my_pid:
+                        continue
+                    self.boss_arrows.append({
+                        "arrow_id": aid,
+                        "owner_id": arrow_info.get('owner'),
+                        "x": float(arrow_info.get('x', 0.0)),
+                        "y": float(arrow_info.get('y', 0.0)),
+                        "vx": float(arrow_info.get('vx', 0.0)),
+                        "vy": float(arrow_info.get('vy', 0.0)),
+                        "life": 1.6,
+                        "traveled": 0.0,
+                        "max_range": 22.0,
+                        "remote": True,
+                    })
             server_damage_rev = int(state.get(
                 'damage_revision',
                 getattr(self.network, 'damage_revision', self.network_damage_revision),
@@ -4453,6 +4982,7 @@ class GameSession:
         self.dodge_invuln_timer = max(self.dodge_invuln_timer, scaled_iframes)
         self.perfect_dodge_triggered = False
         self.parry_timer = 0.0
+        self.cancel_charge()
         self.energy = max(0, self.energy - round(12 * charge))
         self.dash_effect_timer = 0.055
         self.afterimage_timer = 0.025
@@ -4488,6 +5018,7 @@ class GameSession:
             return False
         self.parry_timer = PARRY_DURATION
         self.parry_cooldown = PARRY_COOLDOWN
+        self.cancel_charge()
         self._play_random_sfx(("sword_slice_1", "sword_slice_2"), "combat", restart_if_busy=True)
         if self.network and self.network.connected:
             self.network.trigger_parry()
@@ -4549,17 +5080,31 @@ class GameSession:
         dx, dy = dx / length, dy / length
         stats = self.progression.stats("bow")
         self.inventory["Ok"] -= 1
-        arrow_attack_id = f"arr:{self.next_arrow_id}"
+        arrow_id = f"ov:{self.my_player_id()}:{self.next_arrow_id}"
         self.next_arrow_id += 1
-        self.arrows.append({"x": self.player.x, "y": self.player.y,
-                            "vx": dx * 12.0, "vy": dy * 12.0,
-                            "life": 1.6 * stats.range_multiplier,
-                            "damage": 2 + stats.damage_bonus,
-                            "weapon_level": stats.level,
-                            "attack_id": arrow_attack_id})
+        speed = 12.0
+        vx, vy = dx * speed, dy * speed
+        max_range = round(min(25.0, speed * 1.45 * stats.range_multiplier), 2)
+        life = min(1.8, max_range / speed + 0.05)
+        self.arrows.append({
+            "arrow_id": arrow_id,
+            "owner_id": self.my_player_id(),
+            "x": self.player.x, "y": self.player.y,
+            "vx": vx, "vy": vy,
+            "life": life,
+            "traveled": 0.0,
+            "max_range": max_range,
+            "damage": 2 + stats.damage_bonus,
+            "weapon_level": stats.level,
+            "attack_id": arrow_id,
+            "remote": False,
+        })
         self.facing = ("right" if dx > 0 else "left") if abs(dx) > abs(dy) else ("down" if dy > 0 else "up")
         self.arrow_cooldown = .38 / stats.attack_speed_multiplier
         self._play_sfx("bow_and_arrow", "combat", max_instances=2, restart_if_busy=True)
+        if self.network and self.network.connected:
+            self.network.launch_arrow(arrow_id, "overworld", self.player.x, self.player.y, vx, vy, max_range)
+            self.net_timer = 0.05
         return True
 
     def update_pvp_melee(self):
@@ -4568,7 +5113,6 @@ class GameSession:
         attack = self.combat.attack_profile()
         if not (attack["active"][0] <= self.combat.timer <= attack["active"][1]):
             return
-        hit_x, hit_y, hit_w, hit_h = self.combat.hitbox(self.player, self.facing)
         with self.network.lock:
             players = {pid: dict(data) for pid, data in self.network.other_players.items()}
         for pid, data in players.items():
@@ -4576,11 +5120,12 @@ class GameSession:
             if (target_key in self.combat.hit_targets or data.get("sailing", False)
                     or data.get("boss_active", False)
                     or data.get("zone", "overworld") != "overworld"
-                    or not (hit_x <= data.get("x", -999) <= hit_x + hit_w
-                            and hit_y <= data.get("y", -999) <= hit_y + hit_h)):
+                    or not self.combat.hits_point(self.player, self.facing,
+                                                  data.get("x", -999), data.get("y", -999))):
                 continue
             if self.network.pvp_attack(pid, self.combat.attack_kind,
-                                       self.progression.levels["sword"]):
+                                       self.progression.levels["sword"],
+                                       attack_id=self.current_swing_id):
                 self.combat.hit_targets.add(target_key)
 
     def update_network_entity_melee(self):
@@ -4593,30 +5138,31 @@ class GameSession:
         attack = self.combat.attack_profile()
         if not (attack["active"][0] <= self.combat.timer <= attack["active"][1]):
             return
-        x, y, w, h = self.combat.hitbox(self.player, self.facing)
         sword_level = self.progression.levels["sword"]
         if animals_authoritative:
             for animal in self.animal_system.animals:
                 target_key = f"animal:{animal.id}"
                 if (not animal.alive or target_key in self.combat.hit_targets
-                        or not (x <= animal.x <= x + w and y <= animal.y <= y + h)):
+                        or not self.combat.hits_point(self.player, self.facing, animal.x, animal.y)):
                     continue
                 if self.network.entity_attack(
                         animal.id, self.combat.attack_kind, sword_level,
                         target_type="animal", combo_step=self.combat.combo_step,
                         power=self.combat.attack_power, attack_id=self.current_swing_id):
                     self.combat.hit_targets.add(target_key)
+                    self.net_timer = 0.05
         if enemies_authoritative:
             for monster in self.quest_system.monsters:
                 target_key = f"monster:{monster.id}"
                 if (not monster.alive or target_key in self.combat.hit_targets
-                        or not (x <= monster.x <= x + w and y <= monster.y <= y + h)):
+                        or not self.combat.hits_point(self.player, self.facing, monster.x, monster.y)):
                     continue
                 if self.network.entity_attack(
                         monster.id, self.combat.attack_kind, sword_level,
                         target_type="monster", combo_step=self.combat.combo_step,
                         power=self.combat.attack_power, attack_id=self.current_swing_id):
                     self.combat.hit_targets.add(target_key)
+                    self.net_timer = 0.05
 
     def update_network_animal_melee(self):
         """Compatibility alias for authoritative entity melee intents."""
@@ -4647,7 +5193,8 @@ class GameSession:
         enemies_authoritative = self.has_enemy_authority()
         was_attacking = self.combat.attacking
         prev_timer = self.combat.timer
-        riposte_active = self.riposte_timer > 0 and not enemies_authoritative
+        is_kick = self.combat.attacking and self.combat.attack_kind == "kick"
+        riposte_active = self.riposte_timer > 0 and not enemies_authoritative and not is_kick
         targets = (([] if enemies_authoritative else self.quest_system.monsters)
                    + ([] if animals_authoritative else self.animal_system.animals))
         hits = self.combat.update(dt, self.player, self.facing, targets,
@@ -4657,11 +5204,13 @@ class GameSession:
                                           entity, x, y, lambda px, py: can_stand(self.world, px, py, False))
                                       if entity.kind in ("sheep", "cow")
                                       else can_stand(self.world, x, y, False)),
-                                  damage_multiplier=(2.0 if riposte_active else 1.0))
-        if self.combat.attacking and (not was_attacking or self.combat.timer < prev_timer):
-            self.entity_attack_sequence += 1
-            self.current_swing_id = f"sw:{self.entity_attack_sequence}"
-        elif not self.combat.attacking:
+                                  damage_multiplier=(2.0 if riposte_active else 1.0),
+                                  attacker_id=self.my_player_id())
+        if not enemies_authoritative and self.combat.last_physics_events:
+            self._handle_physics_events(self.combat.last_physics_events)
+        if self.combat.attacking:
+            self.current_swing_id = f"sw:{self.combat.swing_serial}"
+        else:
             self.current_swing_id = None
         if hits and riposte_active:
             self.riposte_timer = 0.0
@@ -4671,10 +5220,11 @@ class GameSession:
         for target, damage, defeated in hits:
             self.spawn_impact(target.x, target.y, 8 if defeated else 5)
             self.award_combat_xp(1 if target.kind in ("sheep", "cow") else max(1, damage), target.kind)
-            is_crit = riposte_active or self.combat.combo_step >= 3 or self.combat.attack_kind == "dash" or defeated
+            is_crit = (riposte_active or self.combat.combo_step >= 3
+                       or self.combat.attack_kind in ("dash", "charged") or defeated)
             self.spawn_combat_popup(
                 str(round(damage)), target.x, target.y - 0.85,
-                (255, 224, 72) if is_crit else (248, 246, 240),
+                (255, 224, 72) if (is_crit and not is_kick) else (248, 246, 240),
                 scale=(3 if riposte_active else 2), duration=0.85,
             )
             if riposte_active:
@@ -4684,6 +5234,15 @@ class GameSession:
                     tr("combat.riposte"), target.x, target.y - 1.35, (255, 236, 115),
                     scale=2, duration=0.95,
                 )
+            elif is_kick and hasattr(target, "stun_timer"):
+                self.spawn_colored_burst(target.x, target.y,
+                                         ((255, 235, 150), (225, 190, 130), (255, 250, 220)), 8)
+                if not defeated:
+                    self.spawn_combat_popup(
+                        tr("combat.stunned"), target.x, target.y - 1.25, (255, 198, 88),
+                        scale=1, duration=0.85,
+                    )
+                self.trigger_screen_shake(3.8, 0.12)
             else:
                 self.trigger_screen_shake(4.2 if is_crit else 2.2, 0.13 if is_crit else 0.09)
             if target.kind in ("sheep", "cow") and target.alive:
@@ -4734,69 +5293,7 @@ class GameSession:
                     for activity in (self.wood_game, self.stone_game, self.grain_game):
                         if activity.active and getattr(activity, "state", None) != "FALL":
                             activity.close()
-        for arrow in self.arrows:
-            arrow["x"] += arrow["vx"] * dt
-            arrow["y"] += arrow["vy"] * dt
-            arrow["life"] -= dt
-            for enemy in self.quest_system.monsters:
-                if enemy.alive and math.hypot(arrow["x"] - enemy.x, arrow["y"] - enemy.y) < .55:
-                    if enemies_authoritative:
-                        if self.network.entity_attack(
-                                enemy.id, "bow", arrow.get("weapon_level", 1),
-                                target_type="monster", attack_id=arrow.get("attack_id")):
-                            arrow["life"] = 0
-                    else:
-                        damage = arrow.get("damage", 2)
-                        enemy.health -= damage
-                        enemy.hit_flash = .16
-                        arrow["life"] = 0
-                        self.spawn_impact(enemy.x, enemy.y, 5)
-                        self.spawn_combat_popup(
-                            str(round(damage)), enemy.x, enemy.y - 0.85,
-                            (255, 224, 72) if enemy.health <= 0 else (248, 246, 240),
-                            scale=2, duration=0.80,
-                        )
-                        self.trigger_screen_shake(2.2, 0.09)
-                        self.award_combat_xp(damage, enemy.kind)
-                        if enemy.health <= 0:
-                            enemy.alive = False
-                            if not enemy.death_handled:
-                                enemy.death_handled = True
-                                self.handle_monster_defeated(enemy)
-                    break
-            if arrow["life"] > 0 and not animals_authoritative:
-                for animal in self.animal_system.animals:
-                    if animal.alive and math.hypot(arrow["x"] - animal.x, arrow["y"] - animal.y) < .62:
-                        damage = arrow.get("damage", 2)
-                        animal.health -= damage
-                        animal.hit_flash = .16
-                        arrow["life"] = 0
-                        self.spawn_impact(animal.x, animal.y, 5)
-                        self.spawn_combat_popup(
-                            str(round(damage)), animal.x, animal.y - 0.80,
-                            (248, 246, 240), scale=2, duration=0.75,
-                        )
-                        self.trigger_screen_shake(1.8, 0.08)
-                        self.award_combat_xp(1, animal.kind)
-                        if animal.health <= 0:
-                            animal.alive = False
-                            if not animal.death_handled:
-                                animal.death_handled = True
-                                self.handle_animal_defeated(animal)
-                        else:
-                            self.animal_system.flee(animal, self.player.x, self.player.y)
-                        break
-            elif arrow["life"] > 0 and animals_authoritative:
-                for animal in self.animal_system.animals:
-                    if animal.alive and math.hypot(arrow["x"] - animal.x, arrow["y"] - animal.y) < .62:
-                        if self.network.entity_attack(
-                                animal.id, "bow", arrow.get("weapon_level", 1),
-                                target_type="animal", attack_id=arrow.get("attack_id")):
-                            arrow["life"] = 0
-                        break
-            if arrow["life"] > 0:
-                self.hit_remote_player_with_arrow(arrow)
-        self.arrows = [arrow for arrow in self.arrows if arrow["life"] > 0]
+        self.update_overworld_arrows(dt)
         if self.health <= 0 and not enemies_authoritative:
             self.health = self.max_health
             self.arrows.clear()
@@ -4806,6 +5303,167 @@ class GameSession:
             self.animal_system.update(dt, self.player,
                                       lambda x, y: can_stand(self.world, x, y, False))
         self.apply_player_knockback(dt)
+
+    def update_overworld_arrows(self, dt):
+        """Step local & visual-only remote overworld arrows with strict range/distance/obstacle culling."""
+        if not self.arrows:
+            return
+        animals_authoritative = bool(self.network and self.network.connected
+                                     and getattr(self.network, 'animal_authority', False))
+        enemies_authoritative = self.has_enemy_authority()
+        naval_authoritative = self.has_naval_authority()
+        remote_players = {}
+        if self.network and self.network.connected:
+            with self.network.lock:
+                remote_players = {pid: dict(data) for pid, data in self.network.other_players.items()}
+        my_pid = self.my_player_id()
+        steps = 2
+        sub_dt = dt / steps
+        for arrow in self.arrows:
+            arrow["life"] -= dt
+            if arrow["life"] <= 0:
+                continue
+            is_remote = bool(arrow.get("remote", False))
+            owner_id = arrow.get("owner_id")
+            max_range = float(arrow.get("max_range", 20.0))
+            for _ in range(steps):
+                if arrow["life"] <= 0:
+                    break
+                step_dx = arrow["vx"] * sub_dt
+                step_dy = arrow["vy"] * sub_dt
+                arrow["x"] += step_dx
+                arrow["y"] += step_dy
+                arrow["traveled"] = arrow.get("traveled", 0.0) + math.hypot(step_dx, step_dy)
+                ax, ay = arrow["x"], arrow["y"]
+                # Strict range & player-distance culling.
+                if (arrow["traveled"] >= max_range
+                        or math.hypot(ax - self.player.x, ay - self.player.y) > 28.0):
+                    arrow["life"] = 0
+                    break
+                # Solid building / boss gate / world-edge obstacle collision.
+                if arrow["traveled"] > 0.22 and self.arrow_hits_overworld_obstacle(ax, ay):
+                    arrow["life"] = 0
+                    self.spawn_colored_burst(ax, ay, ((190, 175, 148), (135, 118, 98)), 4)
+                    break
+                hit = False
+                for enemy in self.quest_system.monsters:
+                    if enemy.alive and math.hypot(ax - enemy.x, ay - enemy.y) < .55:
+                        arrow["life"] = 0
+                        hit = True
+                        if is_remote:
+                            self.spawn_impact(enemy.x, enemy.y, 4)
+                        elif enemies_authoritative:
+                            self.network.entity_attack(
+                                enemy.id, "bow", arrow.get("weapon_level", 1),
+                                target_type="monster", attack_id=arrow.get("attack_id"))
+                            self.net_timer = 0.05
+                        else:
+                            damage = arrow.get("damage", 2)
+                            enemy.health -= damage
+                            enemy.hit_flash = .16
+                            if hasattr(enemy, "aggro_timer"):
+                                enemy.aggro_timer = max(enemy.aggro_timer, 7.5)
+                            self.spawn_impact(enemy.x, enemy.y, 5)
+                            self.spawn_combat_popup(
+                                str(round(damage)), enemy.x, enemy.y - 0.85,
+                                (255, 224, 72) if enemy.health <= 0 else (248, 246, 240),
+                                scale=2, duration=0.80,
+                            )
+                            self.trigger_screen_shake(2.2, 0.09)
+                            self.award_combat_xp(damage, enemy.kind)
+                            if enemy.health <= 0:
+                                enemy.alive = False
+                                if not enemy.death_handled:
+                                    enemy.death_handled = True
+                                    self.handle_monster_defeated(enemy)
+                        break
+                if hit:
+                    break
+                for animal in self.animal_system.animals:
+                    if animal.alive and math.hypot(ax - animal.x, ay - animal.y) < .62:
+                        arrow["life"] = 0
+                        hit = True
+                        if is_remote:
+                            self.spawn_impact(animal.x, animal.y, 4)
+                        elif animals_authoritative:
+                            self.network.entity_attack(
+                                animal.id, "bow", arrow.get("weapon_level", 1),
+                                target_type="animal", attack_id=arrow.get("attack_id"))
+                            self.net_timer = 0.05
+                        else:
+                            damage = arrow.get("damage", 2)
+                            animal.health -= damage
+                            animal.hit_flash = .16
+                            self.spawn_impact(animal.x, animal.y, 5)
+                            self.spawn_combat_popup(
+                                str(round(damage)), animal.x, animal.y - 0.80,
+                                (248, 246, 240), scale=2, duration=0.75,
+                            )
+                            self.trigger_screen_shake(1.8, 0.08)
+                            self.award_combat_xp(1, animal.kind)
+                            if animal.health <= 0:
+                                animal.alive = False
+                                if not animal.death_handled:
+                                    animal.death_handled = True
+                                    self.handle_animal_defeated(animal)
+                            else:
+                                self.animal_system.flee(animal, self.player.x, self.player.y)
+                        break
+                if hit:
+                    break
+                for ship in self.naval.ships:
+                    if ship.alive and ship.kind == "pirate" and math.hypot(ax - ship.x, ay - ship.y) < .85:
+                        arrow["life"] = 0
+                        hit = True
+                        if is_remote:
+                            self.spawn_impact(ship.x, ship.y, 4)
+                        elif naval_authoritative:
+                            self.network.entity_attack(
+                                ship.id, "bow", arrow.get("weapon_level", 1),
+                                target_type="ship", attack_id=arrow.get("attack_id"))
+                            self.net_timer = 0.05
+                        else:
+                            dmg = arrow.get("damage", 2)
+                            ship.health -= dmg
+                            ship.hit_flash = .16
+                            self.spawn_combat_popup(
+                                str(round(dmg)), ship.x, ship.y - 0.85,
+                                (255, 224, 72) if ship.health <= 0 else (248, 246, 240),
+                                scale=2, duration=0.80,
+                            )
+                            self.trigger_screen_shake(2.5, 0.10)
+                            if ship.health <= 0:
+                                ship.alive = False
+                                self.add_resource(self.loot_rng.choice(("Odun", "Tas", "Balik")), 3)
+                                self.add_toast(tr("toast.pirate_sunk"), color=(255, 210, 90))
+                        break
+                if hit:
+                    break
+                if is_remote:
+                    # Visual-only termination on players (never deals local damage).
+                    if (arrow["traveled"] > 0.30 and owner_id != my_pid
+                            and math.hypot(ax - self.player.x, ay - self.player.y) < (.9 if self.is_sailing else .58)):
+                        arrow["life"] = 0
+                        self.spawn_impact(ax, ay, 4)
+                        break
+                    for pid, pdata in remote_players.items():
+                        if (pid == owner_id or pdata.get("boss_active", False)
+                                or pdata.get("zone", "overworld") != "overworld"):
+                            continue
+                        r_rad = .9 if pdata.get("sailing", False) else .58
+                        if (arrow["traveled"] > 0.30
+                                and math.hypot(ax - pdata.get("x", -999), ay - pdata.get("y", -999)) < r_rad):
+                            arrow["life"] = 0
+                            self.spawn_impact(ax, ay, 4)
+                            hit = True
+                            break
+                    if hit:
+                        break
+                else:
+                    if self.hit_remote_player_with_arrow(arrow):
+                        self.net_timer = 0.05
+                        break
+        self.arrows = [arrow for arrow in self.arrows if arrow["life"] > 0]
 
     def _extrapolate_authoritative_cannonballs(self, dt):
         for ball in self.naval.cannonballs:
@@ -4830,37 +5488,7 @@ class GameSession:
         else:
             self._extrapolate_authoritative_cannonballs(dt)
 
-        for arrow in self.arrows:
-            arrow["x"] += arrow["vx"] * dt
-            arrow["y"] += arrow["vy"] * dt
-            arrow["life"] -= dt
-            for ship in self.naval.ships:
-                if (ship.alive and ship.kind == "pirate"
-                        and math.hypot(arrow["x"] - ship.x, arrow["y"] - ship.y) < .85):
-                    if naval_authoritative:
-                        if self.network.entity_attack(
-                                ship.id, "bow", arrow.get("weapon_level", 1),
-                                target_type="ship", attack_id=arrow.get("attack_id")):
-                            arrow["life"] = 0
-                    else:
-                        dmg = arrow.get("damage", 2)
-                        ship.health -= dmg
-                        ship.hit_flash = .16
-                        arrow["life"] = 0
-                        self.spawn_combat_popup(
-                            str(round(dmg)), ship.x, ship.y - 0.85,
-                            (255, 224, 72) if ship.health <= 0 else (248, 246, 240),
-                            scale=2, duration=0.80,
-                        )
-                        self.trigger_screen_shake(2.5, 0.10)
-                        if ship.health <= 0:
-                            ship.alive = False
-                            self.add_resource(self.loot_rng.choice(("Odun", "Tas", "Balik")), 3)
-                            self.add_toast(tr("toast.pirate_sunk"), color=(255, 210, 90))
-                    break
-            if arrow["life"] > 0:
-                self.hit_remote_player_with_arrow(arrow)
-        self.arrows = [arrow for arrow in self.arrows if arrow["life"] > 0]
+        self.update_overworld_arrows(dt)
 
         if not naval_authoritative:
             for ship in self.naval.ships:
@@ -4954,11 +5582,22 @@ class GameSession:
                     self.start_dodge()
                 elif event.key == pygame.K_l and not getattr(event, "repeat", False):
                     self.start_parry()
-                elif event.key in (pygame.K_j, pygame.K_SPACE) and self.equipment.get("sword"):
+                elif event.key == pygame.K_f and not getattr(event, "repeat", False):
+                    self.start_kick()
+                elif event.key == pygame.K_j and not getattr(event, "repeat", False) and self.equipment.get("sword"):
+                    is_wave = self.dash_timer > 0 and self.dash_unlocked
+                    self.combat.start_attack("dash" if is_wave else "normal",
+                                             self.dash_power if is_wave else 1.0)
+                    if not is_wave:
+                        self.j_held = True
+                        self.j_hold_time = 0.0
+                        self.charge_ready = False
+                elif event.key == pygame.K_SPACE and self.equipment.get("sword"):
                     is_wave = self.dash_timer > 0 and self.dash_unlocked
                     self.combat.start_attack("dash" if is_wave else "normal",
                                              self.dash_power if is_wave else 1.0)
                 elif event.key == pygame.K_k and self.equipment.get("sword"):
+                    self.cancel_charge()
                     self.combat.start_attack("crouch")
                 elif (event.key in direction_keys and not getattr(event, "repeat", False)
                       and self.dash_unlocked):
@@ -4968,8 +5607,13 @@ class GameSession:
                         self.last_direction_tap[direction_name] = -10.0
                     else:
                         self.last_direction_tap[direction_name] = self.game_time
+            elif event.type == pygame.KEYUP and event.key == pygame.K_j:
+                self.release_charged_attack()
             elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 3:
                 self.start_parry()
+            elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                if self.equipment.get("bow"):
+                    self.fire_boss_arrow(logical_pos)
             return None
 
         # Victory / Defeat Modal Handling
@@ -5149,8 +5793,11 @@ class GameSession:
             return None
 
         direction_keys = self.MOVE_KEYS
-        if event.type == pygame.KEYUP and event.key in direction_keys:
-            self.held_direction_keys.discard(event.key)
+        if event.type == pygame.KEYUP:
+            if event.key in direction_keys:
+                self.held_direction_keys.discard(event.key)
+            elif event.key == pygame.K_j:
+                self.release_charged_attack()
 
         if event.type == pygame.KEYDOWN:
             if (event.key in direction_keys and not getattr(event, "repeat", False)
@@ -5232,18 +5879,29 @@ class GameSession:
                 self.start_dodge()
             elif event.key == pygame.K_l and not getattr(event, "repeat", False) and not self.map_open and not self.is_sailing:
                 self.start_parry()
-            elif event.key in (pygame.K_j, pygame.K_SPACE) and not self.map_open and not self.is_sailing:
+            elif event.key == pygame.K_j and not getattr(event, "repeat", False) and not self.map_open and not self.is_sailing:
+                if self.equipment.get("sword"):
+                    is_dash = self.dash_timer > 0 and self.dash_unlocked
+                    self.combat.start_attack("dash" if is_dash else "normal",
+                                             self.dash_power if is_dash else 1.0)
+                    if not is_dash:
+                        self.j_held = True
+                        self.j_hold_time = 0.0
+                        self.charge_ready = False
+            elif event.key == pygame.K_SPACE and not self.map_open and not self.is_sailing:
                 if self.equipment.get("sword"):
                     is_dash = self.dash_timer > 0 and self.dash_unlocked
                     self.combat.start_attack("dash" if is_dash else "normal",
                                              self.dash_power if is_dash else 1.0)
             elif event.key == pygame.K_k and not self.map_open and not self.is_sailing:
                 if self.equipment.get("sword"):
+                    self.cancel_charge()
                     self.combat.start_attack("crouch")
 
             elif event.key == self.EMBARK_KEY and not self.map_open:
                 port, distance = self.nearby_port()
                 if port and distance < 2.5:
+                    self.cancel_charge()
                     self.is_sailing = not self.is_sailing
                     if self.is_sailing:
                         self.player.x = port.x + port.dx * 1.5 + 0.5
@@ -5255,6 +5913,8 @@ class GameSession:
                         self.player.x = port.spawn[0]
                         self.player.y = port.spawn[1]
                         self.sail_raised = True
+                elif not self.is_sailing and not getattr(event, "repeat", False):
+                    self.start_kick()
 
         elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 3:
             if not self.map_open and not self.is_sailing:
@@ -5373,8 +6033,18 @@ class GameSession:
             if monster is None:
                 continue
             old_health, old_alive = monster.health, monster.alive
-            monster.x = float(data.get('x', monster.x))
-            monster.y = float(data.get('y', monster.y))
+            old_vx, old_vy = monster.vx, monster.vy
+            sx = float(data.get('x', monster.x))
+            sy = float(data.get('y', monster.y))
+            svx = float(data.get('vx', 0.0))
+            svy = float(data.get('vy', 0.0))
+            err = math.hypot(sx - monster.x, sy - monster.y)
+            if not old_alive or err > 0.9 or (abs(svx) + abs(svy)) < 0.05:
+                monster.x, monster.y = sx, sy
+            else:
+                monster.x += (sx - monster.x) * 0.65
+                monster.y += (sy - monster.y) * 0.65
+            monster.vx, monster.vy = svx, svy
             monster.health = int(data.get('health', monster.health))
             monster.max_health = int(data.get('max_health', monster.max_health))
             monster.alive = bool(data.get('alive', monster.alive))
@@ -5388,6 +6058,7 @@ class GameSession:
                 monster.hit_flash = .16
                 self.spawn_impact(monster.x, monster.y, 8 if not monster.alive else 5)
             if old_alive and not monster.alive:
+                self._spawn_dying_monster(monster, vx=(svx or old_vx), vy=(svy or old_vy))
                 monster.death_handled = True
                 self.processed_deaths.add(monster.id)
 
@@ -5509,11 +6180,14 @@ class GameSession:
             self.sync_resources(0)
             self.sync_treant_network_progress()
             self.sync_combat_events()
+            self.sync_remote_arrows()
             if self.boss_active:
                 self._update_audio(dt)
                 self.floating_texts = [ft for ft in self.floating_texts if ft.update(dt)]
                 self.toasts = [toast for toast in self.toasts if toast.update(dt)]
                 return
+        self.sync_combat_events()
+        self.sync_remote_arrows()
         self.sync_authoritative_animals()
         self.sync_authoritative_enemies()
         self.sync_authoritative_naval()
@@ -5607,7 +6281,9 @@ class GameSession:
         self.parry_timer = max(0.0, self.parry_timer - dt)
         self.parry_cooldown = max(0.0, self.parry_cooldown - dt)
         self.riposte_timer = max(0.0, self.riposte_timer - dt)
+        self.kick_cooldown = max(0.0, self.kick_cooldown - dt)
         self.screen_shake_timer = max(0.0, self.screen_shake_timer - dt)
+        self.update_charge_stance(dt)
         self.energy = min(self.max_energy, self.energy + 7.0 * dt)
         self.cooking_cooldown = max(0.0, self.cooking_cooldown - dt)
         self.player_hit_flash = max(0.0, self.player_hit_flash - dt)
@@ -5645,6 +6321,8 @@ class GameSession:
                 self._extrapolate_authoritative_cannonballs(dt)
         elif self.is_sailing and not self.map_open:
             self.update_naval_combat(dt)
+        else:
+            self.update_overworld_arrows(dt)
 
         # Camera
         target_cam_x, target_cam_y = get_local_camera(self.player, self.fishing)
@@ -5683,7 +6361,8 @@ class GameSession:
                         int(keys[pygame.K_d] or keys[pygame.K_RIGHT]) - int(keys[pygame.K_a] or keys[pygame.K_LEFT]),
                         int(keys[pygame.K_s] or keys[pygame.K_DOWN]) - int(keys[pygame.K_w] or keys[pygame.K_UP]),
                     )
-                    move_player(self.world, self.player, direction, dt, self.is_sailing)
+                    move_scale = CHARGE_MOVE_SCALE if self.charge_stance_ratio() > 0 else 1.0
+                    move_player(self.world, self.player, direction, dt, self.is_sailing, speed_scale=move_scale)
 
             port, distance = self.nearby_port()
             if distance > 2.2: self.port_trigger_ready = True
@@ -5830,12 +6509,16 @@ class GameSession:
                 draw_pos = (pos[0], pos[1] + 7) if (
                     self.combat.attacking and self.combat.attack_kind == "crouch"
                 ) else pos
+                charge_r = self.charge_stance_ratio()
+                if charge_r > 0:
+                    draw_charge_stance(target, draw_pos, charge_r, self.charge_ready, self.game_time)
                 draw_parry_shield(target, draw_pos, self.facing, self.parry_timer,
                                   self.riposte_timer, self.game_time)
                 draw_sword_attack(target, draw_pos, self.facing, self.combat,
                                   riposte_active=(self.riposte_timer > 0))
                 draw_dash_effects(target, self.dash_effects, camera[0], camera[1])
                 draw_impact_particles(target, self.impact_particles, camera[0], camera[1])
+                draw_arrows_list(target, self.boss_arrows, camera[0], camera[1])
 
             remote_arena_entities = []
             if self.network and self.network.connected:
@@ -5905,6 +6588,11 @@ class GameSession:
                     pop.draw(screen, boss_cam[0], boss_cam[1], LOCAL_TILE_SIZE)
             self.hud.draw_health(screen, self.health, self.max_health)
             self.draw_combat_hud(screen, top_y=92)
+            draw_text(screen, self.small_font,
+                      f"{item_name('Ok')}: {self.inventory.get('Ok', 0)}",
+                      (14, 156 if self.dash_unlocked else 150),
+                      (245, 224, 150) if self.inventory.get('Ok', 0) > 0 else (225, 120, 100),
+                      shadow=True)
             boss_controls = tr("hud.boss_controls") if self.dash_unlocked else tr("hud.boss_controls_no_dash")
             draw_text(screen, self.small_font, boss_controls,
                       (12, GAME_HEIGHT - 26), (238, 224, 193))
@@ -6033,6 +6721,10 @@ class GameSession:
                 if monster.alive and (camera_x - 80 <= monster.x * LOCAL_TILE_SIZE <= camera_x + GAME_WIDTH + 80
                                       and camera_y - 80 <= monster.y * LOCAL_TILE_SIZE <= camera_y + GAME_HEIGHT + 80):
                     objects.append((monster.y, "monster", monster))
+            for ghost in self.dying_monsters:
+                if (camera_x - 80 <= ghost["x"] * LOCAL_TILE_SIZE <= camera_x + GAME_WIDTH + 80
+                        and camera_y - 80 <= ghost["y"] * LOCAL_TILE_SIZE <= camera_y + GAME_HEIGHT + 80):
+                    objects.append((ghost["y"], "dying_monster", ghost))
             for animal in self.animal_system.animals:
                 if animal.alive and (camera_x - 80 <= animal.x * LOCAL_TILE_SIZE <= camera_x + GAME_WIDTH + 80
                                      and camera_y - 80 <= animal.y * LOCAL_TILE_SIZE <= camera_y + GAME_HEIGHT + 80):
@@ -6079,6 +6771,8 @@ class GameSession:
                     self.draw_sage(screen, camera_x, camera_y)
                 elif kind == "monster":
                     draw_monster(screen, obj, camera_x, camera_y)
+                elif kind == "dying_monster":
+                    draw_dying_monster(screen, obj, camera_x, camera_y)
                 elif kind == "animal":
                     draw_animal(screen, obj, camera_x, camera_y)
                 elif kind == "loot":
@@ -6132,6 +6826,9 @@ class GameSession:
                                 flash_t, flash_c)
                     if not p["is_sailing"]:
                         if p["is_me"]:
+                            charge_r = self.charge_stance_ratio()
+                            if charge_r > 0:
+                                draw_charge_stance(screen, draw_pos, charge_r, self.charge_ready, self.game_time)
                             draw_parry_shield(screen, draw_pos, p["facing"], self.parry_timer,
                                               self.riposte_timer, self.game_time)
                             if p.get("combat"):
@@ -6163,13 +6860,7 @@ class GameSession:
                 if pop.zone == "overworld":
                     pop.draw(screen, camera_x, camera_y, LOCAL_TILE_SIZE)
 
-            for arrow in self.arrows:
-                ax = round(arrow["x"] * LOCAL_TILE_SIZE) - camera_x
-                ay = round(arrow["y"] * LOCAL_TILE_SIZE) - camera_y
-                angle = math.atan2(arrow["vy"], arrow["vx"])
-                tail = (round(ax - math.cos(angle) * 16), round(ay - math.sin(angle) * 16))
-                pygame.draw.line(screen, (235, 215, 165), tail, (ax, ay), 3)
-                pygame.draw.circle(screen, (75, 62, 47), (ax, ay), 2)
+            draw_arrows_list(screen, self.arrows, camera_x, camera_y)
             for ball in self.naval.cannonballs:
                 bx = round(ball["x"] * LOCAL_TILE_SIZE) - camera_x
                 by = round(ball["y"] * LOCAL_TILE_SIZE) - camera_y
