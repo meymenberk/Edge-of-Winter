@@ -27,7 +27,7 @@ import pygame
 import numpy as np
 
 from .localization import tr
-from .paths import PLATANUS_ASSET_DIR, PROJECT_ROOT
+from .paths import PLATANUS_ASSET_DIR, resource_path
 
 
 __all__ = [
@@ -63,7 +63,7 @@ def resolve_boss_assets_dir(base: Optional[Union[str, Path]] = None) -> Path:
     else:
         supplied_path = Path(base).expanduser()
         supplied = (supplied_path if supplied_path.is_absolute()
-                    else PROJECT_ROOT / supplied_path).resolve()
+                    else resource_path(supplied_path)).resolve()
     dedicated = supplied / BOSS_ASSET_RELATIVE_DIR
     if dedicated.is_dir():
         return dedicated
@@ -2313,7 +2313,7 @@ def run_demo() -> None:
     screen = pygame.display.set_mode((1200, 780))
     pygame.display.set_caption(f"{BOSS_NAME} - Boss Encounter Demo")
     clock = pygame.time.Clock()
-    assets_dir = PROJECT_ROOT
+    assets_dir = resource_path()
     visuals = _DemoGameVisuals(assets_dir)
     encounter = TreantBossEncounter(assets_dir)
     player = _DemoPlayer(encounter.portal_spawn, visuals)

@@ -53,10 +53,10 @@ from modules.settings import (GameSettings, load_settings, random_seed_text,
 
 from modules.paths import (ASSETS_DIR, CLOTHING_ASSET, GAME_LOGO_ASSET, HAIR_SKIN_ASSET, MENU_MUSIC_ASSET,
                            MAIN_MENU_BACKGROUND_ASSET, MENU_BUTTONS_ASSET,
-                           MENU_CHARACTER_ASSET, OVERWORLD_TILESET_ASSET,
+                           MENU_CHARACTER_ASSET, MUSIC_DIR, OVERWORLD_TILESET_ASSET,
                            PLAYER_CHARACTER_DIR, PROJECT_ROOT,
                            SAILBOAT_HULL_ASSET, VILLAGER_ATLAS_ASSET,
-                           require_asset)
+                           require_asset, resource_path, user_data_dir)
 from server import (STATE_ERROR, STATE_RUNNING, STATE_STARTING, STATE_STOPPED,
                     ServerRunner, get_local_lan_ip)
 
@@ -82,8 +82,8 @@ DEFAULT_WIN_W = 1200
 DEFAULT_WIN_H = 780
 FPS = 60
 
-BASE_DIR = PROJECT_ROOT
-SAVE_FILE = BASE_DIR / "savegame.json"
+BASE_DIR = resource_path()
+SAVE_FILE = user_data_dir() / "savegame.json"
 AUTOSAVE_INTERVAL = 60.0
 
 
@@ -2652,7 +2652,7 @@ class GameSession:
         # so preloaded or tool/test sessions never touch the real save file.
         self.autosave_enabled = False
         self.treant_encounter = TreantBossEncounter(
-            BASE_DIR, TreantConfig(tile_size=LOCAL_TILE_SIZE)
+            resource_path(), TreantConfig(tile_size=LOCAL_TILE_SIZE)
         )
         # The session returns the player to the island automatically.
         self.treant_encounter.defeat_hint = tr("boss.returning")
@@ -8136,7 +8136,7 @@ class AutumnGameApp:
         self.is_fullscreen = False
         self.apply_display(self.settings)
         self.clock = pygame.time.Clock()
-        self.audio = AudioManager(BASE_DIR / "music", menu_music=MENU_MUSIC_ASSET)
+        self.audio = AudioManager(MUSIC_DIR, menu_music=MENU_MUSIC_ASSET)
         self.audio.set_category_volume("music", self.settings.music_volume / 100)
         self.is_running = True
 
@@ -9614,6 +9614,14 @@ class AutumnGameApp:
 # Program Entry Point
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
+    # In PyInstaller windowed (console=False) builds on Windows, stdout/stderr
+    # can be None; guard them so log prints never fail inside frozen apps.
+    if getattr(sys, "frozen", False):
+        import os as _os
+        if sys.stdout is None:
+            sys.stdout = open(_os.devnull, "w", encoding="utf-8")
+        if sys.stderr is None:
+            sys.stderr = open(_os.devnull, "w", encoding="utf-8")
     app = AutumnGameApp()
     try:
         app.run()

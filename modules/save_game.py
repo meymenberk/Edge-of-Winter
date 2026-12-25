@@ -15,10 +15,10 @@ import shutil
 import tempfile
 import time
 
-from .paths import PROJECT_ROOT
+from .paths import user_data_dir
 
 SAVE_VERSION = 1
-SAVE_FILE = PROJECT_ROOT / "savegame.json"
+SAVE_FILE = user_data_dir() / "savegame.json"
 
 
 def backup_path(path: Path) -> Path:

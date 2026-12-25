@@ -1,0 +1,94 @@
+name: Build & Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            label: Windows
+            artifact_name: EdgeOfWinter-windows-x64
+            archive_name: EdgeOfWinter-windows-x64.zip
+          - os: ubuntu-latest
+            label: Linux
+            artifact_name: EdgeOfWinter-linux-x64
+            archive_name: EdgeOfWinter-linux-x64.tar.gz
+          - os: macos-latest
+            label: macOS
+            artifact_name: EdgeOfWinter-macos
+            archive_name: EdgeOfWinter-macos.zip
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies and PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Build executable with PyInstaller
+        run: pyinstaller --clean --noconfirm edge_of_winter.spec
+
+      - name: Package Windows archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
+          Compress-Archive -Path "dist/EdgeOfWinter" -DestinationPath "release-artifacts/${{ matrix.archive_name }}" -Force
+
+      - name: Package Linux archive
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          mkdir -p release-artifacts
+          tar -czf "release-artifacts/${{ matrix.archive_name }}" -C dist EdgeOfWinter
+
+      - name: Package macOS app archive
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          mkdir -p release-artifacts
+          ditto -c -k --keepParent "dist/EdgeOfWinter.app" "release-artifacts/${{ matrix.archive_name }}"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: release-artifacts/${{ matrix.archive_name }}
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Create GitHub Release and attach archives
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-artifacts/*
+          generate_release_notes: true

@@ -1,5 +1,27 @@
+# Build & packaging outputs (keep edge_of_winter.spec tracked)
+dist/
+build/
+
+# Python bytecode & virtual environments
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.venv/
+venv/
+env/
+
+# User settings, saves, and backups
 savegame.json
 savegame.json.bak
 savegame.seed-*.json
+savegame.corrupt-*.json
+settings.json
+*.bak
+
+# Test & editor/OS caches
+.pytest_cache/
+.backups/
 .DS_Store
+Thumbs.db
 test.py

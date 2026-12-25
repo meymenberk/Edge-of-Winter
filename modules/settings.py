@@ -12,9 +12,9 @@ import secrets
 import tempfile
 
 from .localization import tr
-from .paths import PROJECT_ROOT
+from .paths import user_data_dir
 
-SETTINGS_FILE = PROJECT_ROOT / "settings.json"
+SETTINGS_FILE = user_data_dir() / "settings.json"
 MAX_SEED = 2 ** 31 - 1
 _HOST_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
 
@@ -87,6 +87,7 @@ class GameSettings:
 
 
 def load_settings(path: Path = SETTINGS_FILE) -> GameSettings:
+    path = Path(path)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
@@ -115,6 +116,7 @@ def load_settings(path: Path = SETTINGS_FILE) -> GameSettings:
 
 
 def save_settings(settings: GameSettings, path: Path = SETTINGS_FILE) -> None:
+    path = Path(path)
     settings = settings.validated()
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)

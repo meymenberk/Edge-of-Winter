@@ -9,7 +9,7 @@ import unicodedata
 import numpy as np
 import pygame
 
-from .paths import PROJECT_ROOT
+from .paths import resource_path
 
 DIRECTIONS = ('down', 'right', 'up', 'left')
 EXTENSIONS = ('.png', '.jpg', '.jpeg', '.webp')
@@ -19,7 +19,7 @@ CANONICAL_CHARACTER_ASSET = Path('assets') / 'characters' / 'player' / 'manchar.
 def find_character_asset(directory):
     root = Path(directory).expanduser()
     if not root.is_absolute():
-        root = PROJECT_ROOT / root
+        root = resource_path(root)
     canonical = root / CANONICAL_CHARACTER_ASSET
     if canonical.is_file():
         return canonical
